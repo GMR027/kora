@@ -632,62 +632,65 @@ pub async fn library_ensure_cover(
     book_summary(&state, &book).await
 }
 
+/// Garantiza que el libro tenga una portada legible. Si ya la tiene y el
+/// archivo sigue en disco no hace nada; si falta, la vuelve a extraer.
 async fn attach_generated_cover(state: &AppState, book: &mut Book) -> Result<()> {
-    if book.cover_hash.is_some() {
-        return Ok(());
+    if let (Some(hash), Some(extension)) = (&book.cover_hash, &book.cover_ext) {
+        let current = AssetRef {
+            kind: AssetKind::Cover,
+            hash: hash.clone(),
+            extension: extension.clone(),
+        };
+        if state.storage.assets.exists(&current)? {
+            return Ok(());
+        }
     }
 
-    let reference = AssetRef {
-        kind: AssetKind::Book,
-        hash: book.content_hash.clone(),
-        extension: book.content_ext.clone(),
-    };
-    let path = state.storage.assets.path(&reference)?;
+    let path = book_source_path(state, book)?;
     let format = book.format;
     let title = book.title.clone();
     let author = book.author.clone();
-    let task_path = path.clone();
 
-    let generated = tokio::task::spawn_blocking(move || -> Option<(Vec<u8>, String)> {
-        match format {
-            BookFormat::Pdf => {
-                if let Some((bytes, extension)) = crate::commands::reader::render_cover(&task_path)
-                {
-                    return Some((bytes, extension.to_string()));
-                }
-                fallback_cover(&title, author.as_deref())
-            }
-            BookFormat::Epub => {
-                if let Ok(inspection) = ReaderService::new().inspect_epub(&task_path)
-                    && let Some(cover) = inspection.cover
-                {
-                    return Some((cover.bytes, cover.extension.to_string()));
-                }
-                fallback_cover(&title, author.as_deref())
-            }
+    let cover = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let original = match format {
+            BookFormat::Pdf => crate::commands::reader::render_cover(&path).map(|(bytes, _)| bytes),
+            BookFormat::Epub => ReaderService::new()
+                .inspect_epub(&path)
+                .ok()
+                .and_then(|inspection| inspection.cover)
+                .map(|cover| cover.bytes),
+        };
+        // Una portada declarada pero corrupta no deja el libro sin imagen.
+        if let Some(cover) = original.and_then(|bytes| crate::covers::normalize(&bytes).ok()) {
+            return Ok(cover);
         }
+        design_cover(&title, author.as_deref(), 0)
     })
     .await
-    .map_err(|error| KoraError::Internal(format!("tarea de portada: {error}")))?;
-
-    let Some((bytes, extension)) = generated else {
-        return Ok(());
-    };
+    .map_err(|error| KoraError::Internal(format!("tarea de portada: {error}")))??;
 
     let asset = state
         .storage
         .assets
-        .put_bytes(AssetKind::Cover, &bytes, &extension)?;
+        .put_bytes(AssetKind::Cover, &cover, "jpg")?;
     book.cover_hash = Some(asset.hash);
     book.cover_ext = Some(asset.extension);
     state.storage.books.update(book).await?;
     Ok(())
 }
 
-fn fallback_cover(title: &str, author: Option<&str>) -> Option<(Vec<u8>, String)> {
-    crate::tejido::cover::render_cover_bytes(title, author.unwrap_or("Kora"))
-        .ok()
-        .map(|bytes| (bytes, "png".to_string()))
+fn book_source_path(state: &AppState, book: &Book) -> Result<PathBuf> {
+    state.storage.assets.path(&AssetRef {
+        kind: AssetKind::Book,
+        hash: book.content_hash.clone(),
+        extension: book.content_ext.clone(),
+    })
+}
+
+fn design_cover(title: &str, author: Option<&str>, variant: usize) -> Result<Vec<u8>> {
+    let png = crate::tejido::cover::render_design_bytes(title, author.unwrap_or(""), variant)
+        .map_err(|error| KoraError::Internal(format!("{error:#}")))?;
+    crate::covers::normalize(&png)
 }
 
 #[tauri::command]
@@ -696,19 +699,128 @@ pub async fn library_replace_cover(
     book_id: String,
     source: String,
 ) -> Result<BookSummary> {
-    let mut book = state
-        .storage
-        .books
-        .get(&book_id)
-        .await?
-        .ok_or_else(|| KoraError::NotFound(format!("libro {book_id}")))?;
+    const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
 
+    let book = owned_book(&state, &book_id).await?;
     let source_path = PathBuf::from(&source);
-    let extension = detect_image_extension(&source_path)?;
+    detect_image_extension(&source_path)?;
+    if std::fs::metadata(&source_path)?.len() > MAX_FILE_BYTES {
+        return Err(KoraError::InvalidInput(
+            "la imagen supera los 40 MB; elige una más pequeña".into(),
+        ));
+    }
+    let cover =
+        tokio::task::spawn_blocking(move || crate::covers::normalize(&std::fs::read(source_path)?))
+            .await
+            .map_err(|error| KoraError::Internal(format!("tarea de portada: {error}")))??;
+    store_cover(&state, book, cover).await
+}
+
+const PDF_COVER_PAGES: usize = 4;
+
+/// Portadas que ofrece el propio libro: imágenes del EPUB, primeras páginas
+/// del PDF y los diseños generados con su título.
+#[tauri::command]
+pub async fn library_cover_candidates(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<crate::covers::CoverCandidate>> {
+    let book = owned_book(&state, &book_id).await?;
+    let path = book_source_path(&state, &book)?;
+    tokio::task::spawn_blocking(move || {
+        let mut candidates = Vec::new();
+        let mut push = |id: String, kind: &'static str, position: usize, bytes: &[u8]| {
+            if let Ok(preview) = crate::covers::preview(bytes) {
+                candidates.push(crate::covers::CoverCandidate {
+                    id,
+                    kind,
+                    position,
+                    preview,
+                });
+            }
+        };
+        match book.format {
+            BookFormat::Epub => {
+                // Un EPUB ilegible sigue pudiendo usar un diseño generado.
+                let images = crate::reader::epub::cover_images(&path).unwrap_or_default();
+                for (position, (href, bytes)) in images.iter().enumerate() {
+                    push(format!("embedded:{href}"), "embedded", position, bytes);
+                }
+            }
+            BookFormat::Pdf => {
+                for page in 0..PDF_COVER_PAGES {
+                    let Some((bytes, _)) = crate::commands::reader::render_page_cover(&path, page)
+                    else {
+                        break;
+                    };
+                    push(format!("page:{page}"), "page", page, &bytes);
+                }
+            }
+        }
+        for variant in 0..crate::tejido::cover::DESIGN_COUNT {
+            if let Ok(bytes) = design_cover(&book.title, book.author.as_deref(), variant) {
+                push(format!("design:{variant}"), "design", variant, &bytes);
+            }
+        }
+        Ok(candidates)
+    })
+    .await
+    .map_err(|error| KoraError::Internal(format!("tarea de portada: {error}")))?
+}
+
+/// Aplica una portada elegida en la interfaz. `choice` es el id de una
+/// candidata o una imagen `data:` (páginas que pdf.js dibuja en Android).
+#[tauri::command]
+pub async fn library_set_cover(
+    state: State<'_, AppState>,
+    book_id: String,
+    choice: String,
+) -> Result<BookSummary> {
+    let book = owned_book(&state, &book_id).await?;
+    let path = book_source_path(&state, &book)?;
+    let title = book.title.clone();
+    let author = book.author.clone();
+    let cover = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let missing = || KoraError::NotFound("esa portada ya no está disponible".into());
+        if choice.starts_with("data:") {
+            return crate::covers::normalize(&crate::covers::from_data_url(&choice)?);
+        }
+        let (kind, value) = choice.split_once(':').ok_or_else(missing)?;
+        match kind {
+            "embedded" => {
+                let (_, bytes) = crate::reader::epub::cover_images(&path)?
+                    .into_iter()
+                    .find(|(href, _)| href == value)
+                    .ok_or_else(missing)?;
+                crate::covers::normalize(&bytes)
+            }
+            "page" => {
+                let page = value.parse().map_err(|_| missing())?;
+                let (bytes, _) =
+                    crate::commands::reader::render_page_cover(&path, page).ok_or_else(missing)?;
+                crate::covers::normalize(&bytes)
+            }
+            "design" => {
+                let variant = value.parse().map_err(|_| missing())?;
+                design_cover(&title, author.as_deref(), variant)
+            }
+            _ => Err(missing()),
+        }
+    })
+    .await
+    .map_err(|error| KoraError::Internal(format!("tarea de portada: {error}")))??;
+    store_cover(&state, book, cover).await
+}
+
+/// Guarda una portada ya normalizada y retira la anterior si nadie más la usa.
+/// El archivo nuevo existe antes de tocar la fila, y el viejo solo se mueve a
+/// la papelera cuando la fila ya apunta al nuevo.
+async fn store_cover(state: &AppState, mut book: Book, cover: Vec<u8>) -> Result<BookSummary> {
+    let book_id = book.id.clone();
     let asset = state
         .storage
         .assets
-        .put_file(AssetKind::Cover, &source_path, extension)?;
+        .put_bytes(AssetKind::Cover, &cover, "jpg")?;
 
     let previous = book.cover_hash.clone().zip(book.cover_ext.clone());
 
@@ -752,7 +864,7 @@ pub async fn library_replace_cover(
         }
     }
 
-    book_summary(&state, &book).await
+    book_summary(state, &book).await
 }
 
 #[tauri::command]

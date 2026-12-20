@@ -14,10 +14,33 @@ pub enum AudiobookScope {
         start: usize,
         end: usize,
     },
+    /// Varios capítulos elegidos a mano, en el orden del libro.
+    Chapters {
+        sections: Vec<usize>,
+    },
     FullBook,
 }
 
 impl AudiobookScope {
+    /// Índices que hay que leer de un libro con `total` secciones, en orden y
+    /// sin repetidos. Un índice fuera de rango es un error, no se ignora.
+    pub fn indices(&self, total: usize) -> crate::error::Result<Vec<usize>> {
+        let mut indices = match self {
+            Self::FullBook => (0..total).collect(),
+            Self::Chapter { section } | Self::Selection { section, .. } => vec![*section],
+            Self::Chapters { sections } => sections.clone(),
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        if let Some(out) = indices.iter().find(|index| **index >= total) {
+            return Err(crate::error::KoraError::InvalidInput(format!(
+                "la sección {} está fuera del libro",
+                out + 1
+            )));
+        }
+        Ok(indices)
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Chapter { section } => format!("capítulo {}", section + 1),
@@ -26,6 +49,7 @@ impl AudiobookScope {
                 start,
                 end,
             } => format!("selección {start}-{end} de la sección {}", section + 1),
+            Self::Chapters { sections } => format!("{} capítulos", sections.len()),
             Self::FullBook => "libro completo".to_string(),
         }
     }
@@ -50,6 +74,18 @@ impl SourceSection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_lists_are_ordered_and_bounded() {
+        let scope: AudiobookScope =
+            serde_json::from_str(r#"{"kind":"chapters","sections":[4,1,4]}"#).expect("chapters");
+        assert_eq!(scope.indices(5).expect("rango"), vec![1, 4]);
+        assert!(scope.indices(4).is_err());
+        assert_eq!(
+            AudiobookScope::FullBook.indices(3).expect("todo"),
+            vec![0, 1, 2]
+        );
+    }
 
     #[test]
     fn scope_deserializes_from_the_frontend_shape() {

@@ -1,15 +1,20 @@
-# Kora 0.2.1
+# Kora 0.3.0
 
-- **Enviar a audiolibro**: el menú de cada libro añade una ficha a Audiolibros
-  sin generar un M4B. El audio se narra en tiempo real al elegir un capítulo,
-  usando la voz TTS configurada para ese libro.
-- Los audiolibros **bajo demanda** muestran su propia etiqueta y filtro, no
-  ocupan espacio de audio y recuerdan el último capítulo escuchado.
-- La lista de capítulos usa las secciones reales del EPUB o las páginas del PDF.
-  Se puede pausar, reanudar y continuar desde el mini-reproductor global.
-- Los audiolibros bajo demanda no se añaden a álbumes ni se comparten, porque no
-  tienen un archivo que transferir. Borrar la ficha no borra el libro.
-- Se mantienen las mejoras de Kora 0.2.0: lectura continua con Supertonic,
-  limpieza de voz, reproducción en segundo plano y mini-reproductor global.
-- APK Android `arm64` con `versionCode` 12. Los paquetes de Linux se actualizan
+- **Lector renovado**: barra de una sola fila, menú «Más», modo concentración,
+  deslizador para moverse por el libro, tiempo restante del capítulo y botón
+  para volver tras un salto. Una estantería con portadas sustituye a la lista.
+- **Gestos en el móvil**: pasa página deslizando o tocando los bordes; el centro
+  oculta las barras y el gesto Atrás cierra el panel, el modo concentración y
+  después el libro.
+- **Anotaciones unificadas**: barra junto al texto seleccionado, también en PDF,
+  y un solo panel por capítulos con búsqueda, filtros, deshacer al borrar y
+  exportación a Markdown.
+- **Audiolibros por pasos**: elige los capítulos, la voz y revisa la duración
+  estimada. Si la conversión se interrumpe, continúa desde el último capítulo
+  terminado.
+- **Portadas**: elige entre las imágenes del libro, las páginas del PDF, tres
+  diseños de Kora o un archivo. Las imágenes se validan y se enderezan.
+- **Correcciones**: el texto ya no se desplaza ni se corta en modo paginado, y
+  «Crear audiolibro» abre el libro elegido en lugar del primero.
+- APK Android `arm64` con `versionCode` 13. Los paquetes de Linux se actualizan
   con los mismos cambios.

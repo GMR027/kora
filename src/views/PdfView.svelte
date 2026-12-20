@@ -5,12 +5,16 @@
   import * as pdfjsLib from "pdfjs-dist";
   import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
   import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+  import { lastMarkerColor, markerColors, reactionOptions, rememberMarkerColor } from "../lib/annotations";
+  import SelectionToolbar from "../lib/components/SelectionToolbar.svelte";
   import AnnotationPanel from "../lib/components/AnnotationPanel.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import { t, translate } from "../lib/i18n";
   import { ttsAutoAdvance } from "../lib/ttsPlayer";
   import {
+    addExtract,
     addMarker,
+    addReaction,
     buildAutoIndex,
     errorMessage,
     getMirrorStatus,
@@ -47,6 +51,7 @@
     practiceStart,
     practiceStop,
   } from "../lib/api";
+  import { notifySuccess } from "../lib/toast";
   import type {
     Annotation,
     AnnotationAnchor,
@@ -114,26 +119,11 @@
     end: number;
     text: string;
     x: number;
-    y: number;
+    top: number;
+    bottom: number;
   }
 
-  const colors = [
-    "#ffd166",
-    "#8ecae6",
-    "#b7e4c7",
-    "#ffb4a2",
-    "#cdb4db",
-    "#f4a261",
-    "#90be6d",
-    "#e9c46a",
-  ];
-  const quickReactions: { kind: ReactionKind; emoji: string; label: string }[] = [
-    { kind: "like", emoji: "👍", label: "Me gusta" },
-    { kind: "surprise", emoji: "😮", label: "Sorpresa" },
-    { kind: "tension", emoji: "😬", label: "Tensión" },
-    { kind: "boredom", emoji: "😴", label: "Aburrimiento" },
-    { kind: "emotion", emoji: "🥹", label: "Emoción" },
-  ];
+  const colors = markerColors.map((color) => color.value);
 
   // El modo paginado muestra dos hojas enfrentadas en cuanto hay ancho
   // suficiente; el umbral es menor que en EPUB porque cada hoja PDF ya
@@ -165,10 +155,12 @@
   let selection = $state<SelectionInfo | null>(null);
   let activeAnnotation = $state<Annotation | null>(null);
   let annotationNote = $state("");
-  let annotationColor = $state(colors[0]);
+  let annotationColor = $state(lastMarkerColor());
   let extractNotice = $state<string | null>(null);
   let annotationsOpen = $state(false);
-  let annotationsTab = $state<"marker" | "note" | "extract" | "reaction">("marker");
+  let annotationsTab = $state<"marker" | "note" | "extract" | "reaction" | null>(null);
+  let composeToken = $state(0);
+  let toolsOpen = $state(false);
   let annotationsRefresh = $state(0);
   let voiceRecordToken = $state(0);
   let panelAnchor = $state<AnnotationAnchor | null>(null);
@@ -870,7 +862,7 @@
       const lineLeft =
         lineStartLeft(render.layer, reaction.offsetStart) ?? first.left;
 
-      const meta = quickReactions.find((item) => item.kind === reaction.kind);
+      const meta = reactionOptions.find((item) => item.kind === reaction.kind);
       const button = document.createElement("button");
       button.className = "text-mark kind-reaction";
       button.style.left = `${lineLeft * render.scale - 13 - slotFor(lineLeft, first)}px`;
@@ -1090,7 +1082,8 @@
       end,
       text,
       x: rect.left + rect.width / 2,
-      y: rect.top,
+      top: rect.top,
+      bottom: rect.bottom,
     };
   }
 
@@ -1186,10 +1179,10 @@
       `— ${session.document.title}${session.document.author ? `, ${session.document.author}` : ""}`,
     ].join("\n\n");
     if (await copyText(citation)) {
-      extractNotice = "Cita copiada.";
+      extractNotice = translate("reader.quoteCopied");
       window.setTimeout(() => (extractNotice = null), 2400);
     } else {
-      extractNotice = "No se pudo copiar la cita.";
+      extractNotice = translate("reader.copyFailed");
       window.setTimeout(() => (extractNotice = null), 2400);
     }
   }
@@ -1241,8 +1234,9 @@
   }
 
   function openAnnotations(
-    tab: "marker" | "note" | "extract" | "reaction",
+    tab: "marker" | "note" | "extract" | "reaction" | null = null,
   ) {
+    toolsOpen = false;
     panelAnchor = captureAnchor();
     annotationsTab = tab;
     annotationsOpen = true;
@@ -1254,6 +1248,70 @@
     activeAnnotation = null;
     annotationsRefresh += 1;
   }
+
+  function takeSelection() {
+    const anchor = captureAnchor();
+    clearSelection();
+    return {
+      bookId: session.bookId,
+      chapterIndex: anchor.section,
+      offsetStart: anchor.offsetStart,
+      offsetEnd: anchor.offsetEnd,
+      text: anchor.text.trim(),
+    };
+  }
+
+  function clearSelection() {
+    selection = null;
+    window.getSelection()?.removeAllRanges();
+  }
+
+  function composeNote() {
+    panelAnchor = captureAnchor();
+    clearSelection();
+    composeToken += 1;
+  }
+
+  async function saveQuote() {
+    if (!selection) return;
+    try {
+      await addExtract({ ...takeSelection(), note: null, citation: null });
+      notifySuccess(translate("annot.quoteSaved"));
+      await refreshMarkers();
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
+
+  async function reactToSelection(kind: ReactionKind) {
+    if (!selection) return;
+    try {
+      await addReaction({ ...takeSelection(), kind, text: null });
+      notifySuccess(translate("annot.reactionSaved"));
+      await refreshMarkers();
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
+
+  let selectionTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Los tiradores táctiles no emiten `mouseup` al ampliar la selección.
+  $effect(() => {
+    const onChange = () => {
+      clearTimeout(selectionTimer);
+      if (!window.matchMedia("(pointer: coarse)").matches || annotationsOpen) return;
+      selectionTimer = setTimeout(() => {
+        const current = window.getSelection();
+        if (current && !current.isCollapsed) captureSelection();
+      }, 220);
+    };
+    document.addEventListener("selectionchange", onChange);
+    return () => {
+      clearTimeout(selectionTimer);
+      document.removeEventListener("selectionchange", onChange);
+    };
+  });
 
   function closeAnnotations() {
     annotationsOpen = false;
@@ -1544,6 +1602,7 @@
   }
 
   async function openMirrorPanel() {
+    toolsOpen = false;
     mirrorOpen = !mirrorOpen;
     if (mirrorOpen) {
       tocOpen = false;
@@ -1761,6 +1820,7 @@
   }
 
   async function openCharacterPanel() {
+    toolsOpen = false;
     characterPanelOpen = true;
     tocOpen = false;
     searchOpen = false;
@@ -1793,6 +1853,7 @@
   }
 
   async function openPracticePanel() {
+    toolsOpen = false;
     practiceOpen = true;
     tocOpen = false;
     searchOpen = false;
@@ -1963,10 +2024,9 @@
       >
         <Icon name="search" size={15} /> {$t("common.search")}
       </button>
-      <button class="ghost small" onclick={() => openAnnotations("marker")}>
+      <button class="ghost small" onclick={() => openAnnotations()}>
         {$t("reader.annotations")}
       </button>
-      <button class="ghost small" onclick={openMirrorPanel}>{$t("reader.mirror")}</button>
       <button class="ghost small" onclick={toggleTts} disabled={!installedVoice}>
         {ttsState === "preparing"
           ? $t("reader.preparingVoice")
@@ -1982,6 +2042,35 @@
       {#if excerptTts}
         <span class="tts-excerpt">{$t("reader.excerptLabel")}</span>
       {/if}
+      <button
+        class="ghost small"
+        onclick={() => onzoom?.(Math.max(0.6, Number((zoom - 0.1).toFixed(1))))}
+      >
+        −
+      </button>
+      <span class="zoom">{Math.round(zoom * 100)}%</span>
+      <button
+        class="ghost small"
+        onclick={() => onzoom?.(Math.min(2.5, Number((zoom + 0.1).toFixed(1))))}
+      >
+        +
+      </button>
+      {#if installedVoices.find((voice) => voice.id === preferredVoiceId)?.cloned}
+        <span class="voice-watermark">{$t("pdf.clonedWatermark")}</span>
+      {/if}
+      <button
+        class="ghost small"
+        class:active={toolsOpen}
+        aria-expanded={toolsOpen}
+        aria-label={$t("reader.audioTools")}
+        title={$t("reader.audioTools")}
+        onclick={() => (toolsOpen = !toolsOpen)}
+      >
+        <Icon name="more" size={17} />
+      </button>
+    </div>
+    {#if toolsOpen}
+      <div class="pdf-tools" role="group" aria-label={$t("reader.audioTools")}>
       <label class="tts-rate-pdf" title={$t("reader.readingSpeed")}>
         <span>{ttsRate.toFixed(1)}×</span>
         <input
@@ -2031,23 +2120,9 @@
         />
         {$t("reader.autoAdvance")}
       </label>
-      <button
-        class="ghost small"
-        onclick={() => onzoom?.(Math.max(0.6, Number((zoom - 0.1).toFixed(1))))}
-      >
-        −
-      </button>
-      <span class="zoom">{Math.round(zoom * 100)}%</span>
-      <button
-        class="ghost small"
-        onclick={() => onzoom?.(Math.min(2.5, Number((zoom + 0.1).toFixed(1))))}
-      >
-        +
-      </button>
-      {#if installedVoices.find((voice) => voice.id === preferredVoiceId)?.cloned}
-        <span class="voice-watermark">{$t("pdf.clonedWatermark")}</span>
-      {/if}
-    </div>
+      <button class="ghost small" onclick={openMirrorPanel}>{$t("reader.mirror")}</button>
+      </div>
+    {/if}
   </div>
 
   {#if handoff}
@@ -2158,6 +2233,28 @@
     </p>
   {/if}
 
+  {#if selection && !annotationsOpen}
+    <SelectionToolbar
+      text={selection.text}
+      x={selection.x}
+      top={selection.top}
+      bottom={selection.bottom}
+      color={annotationColor}
+      onHighlight={(color) => {
+        annotationColor = color;
+        rememberMarkerColor(color);
+        void markSelection("highlight", color);
+      }}
+      onUnderline={(color) => void markSelection("underline", color)}
+      onNote={composeNote}
+      onExtract={saveQuote}
+      onReact={reactToSelection}
+      onCopy={copyQuote}
+      onListen={installedVoice ? listenSelection : undefined}
+      onClose={clearSelection}
+    />
+  {/if}
+
   <AnnotationPanel
     bookId={session.bookId}
     bookTitle={session.document.title}
@@ -2165,19 +2262,19 @@
     sectionCount={pageCount}
     sections={annotationSections}
     currentSection={currentPage}
-    {annotations}
     anchor={annotationAnchor}
     open={annotationsOpen}
     initialTab={annotationsTab}
     refreshToken={annotationsRefresh}
     recordToken={voiceRecordToken}
+    {composeToken}
     onClose={closeAnnotations}
+    onComposerClose={() => {
+      if (!annotationsOpen) panelAnchor = null;
+    }}
     onJump={jumpToAnnotation}
     onRefreshMarkers={refreshMarkers}
     onAddMarker={addPageBookmark}
-    onMarkSelection={markSelection}
-    onCopyQuote={copyQuote}
-    onListenSelection={listenSelection}
     onError={(message) => (error = message)}
   />
 
@@ -3499,5 +3596,58 @@
       flex-direction: column;
       align-items: stretch;
     }
+  }
+
+  .pdf-toolbar {
+    position: relative;
+  }
+
+  .pdf-tools {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    width: min(24rem, 100%);
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  .pdf-tools .tts-rate-pdf,
+  .pdf-tools .voice-select,
+  .pdf-tools .tts-auto {
+    flex: 1 1 100%;
+    min-height: 36px;
+  }
+
+  .pdf-tools input[type="range"] {
+    flex: 1;
+  }
+
+  @media (max-width: 900px) {
+    .pdf-actions {
+      flex-wrap: nowrap;
+      width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .pdf-actions button,
+    .pdf-tools button {
+      flex: 0 0 auto;
+      min-height: 42px;
+    }
+  }
+
+  .pdf-actions::-webkit-scrollbar {
+    display: none;
   }
 </style>

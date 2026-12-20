@@ -38,6 +38,112 @@ pub fn render_cover_bytes(title: &str, subtitle: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Diseños que se pueden elegir para un libro sin portada propia.
+pub const DESIGN_COUNT: usize = 3;
+
+/// Portada generada para un libro de la biblioteca.
+pub fn render_design_bytes(title: &str, author: &str, variant: usize) -> Result<Vec<u8>> {
+    let image = match variant {
+        0 => build_cover(title, author)?,
+        1 => build_paper_cover(title, author)?,
+        2 => build_band_cover(title, author)?,
+        _ => anyhow::bail!("diseño de portada desconocido"),
+    };
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .context("no se pudo codificar la portada")?;
+    Ok(bytes)
+}
+
+const WIDTH: u32 = 1200;
+const HEIGHT: u32 = 1600;
+
+/// Ajusta el cuerpo de letra hasta que el título cabe en `max_lines`.
+fn fitted_title(title: &str, font: &FontArc, width: i32, max_lines: usize) -> (f32, Vec<String>) {
+    let mut size = 128.0;
+    loop {
+        let scale = PxScale::from(size);
+        let mut lines = wrap(title.trim(), font, scale, width);
+        let fits = lines.len() <= max_lines
+            && lines
+                .iter()
+                .all(|line| text_size(scale, font, line).0 as i32 <= width);
+        if fits || size <= 56.0 {
+            lines.truncate(max_lines);
+            return (size, lines);
+        }
+        size -= 8.0;
+    }
+}
+
+fn draw_lines(
+    image: &mut RgbaImage,
+    font: &FontArc,
+    lines: &[String],
+    size: f32,
+    left: i32,
+    mut top: i32,
+    color: Rgba<u8>,
+) {
+    for line in lines {
+        draw_text_mut(image, color, left, top, PxScale::from(size), font, line);
+        top += (size * 1.18) as i32;
+    }
+}
+
+/// Papel claro con filete de color, al estilo de una edición de bolsillo.
+fn build_paper_cover(title: &str, author: &str) -> Result<RgbaImage> {
+    let font = FontArc::try_from_slice(FONT_BYTES).context("fuente de portada inválida")?;
+    let (base, _) = colors(title);
+    let ink = Rgba([base.0, base.1, base.2, 255]);
+    let mut image = RgbaImage::from_pixel(WIDTH, HEIGHT, Rgba([246, 241, 230, 255]));
+    draw_filled_rect_mut(&mut image, Rect::at(0, 0).of_size(56, HEIGHT), ink);
+    draw_filled_rect_mut(&mut image, Rect::at(150, 230).of_size(170, 14), ink);
+
+    let (size, lines) = fitted_title(title, &font, WIDTH as i32 - 270, 6);
+    let dark = Rgba([34, 32, 30, 255]);
+    draw_lines(&mut image, &font, &lines, size, 150, 300, dark);
+    let author_lines = wrap(author, &font, PxScale::from(50.0), WIDTH as i32 - 270);
+    if !author.trim().is_empty() {
+        draw_lines(&mut image, &font, &author_lines, 50.0, 150, 1380, ink);
+    }
+    Ok(image)
+}
+
+/// Bloque de color con el título sobre una banda clara.
+fn build_band_cover(title: &str, author: &str) -> Result<RgbaImage> {
+    let font = FontArc::try_from_slice(FONT_BYTES).context("fuente de portada inválida")?;
+    let (base, accent) = colors(title);
+    let mut image = RgbaImage::from_pixel(WIDTH, HEIGHT, Rgba([accent.0, accent.1, accent.2, 255]));
+    let deep = blend(base, (12, 14, 18), 0.25);
+    let deep = Rgba([deep.0, deep.1, deep.2, 255]);
+    for step in 0..7u32 {
+        let y = 70 + step as i32 * 62;
+        draw_filled_rect_mut(
+            &mut image,
+            Rect::at(0, y).of_size(WIDTH, 8 + step * 6),
+            deep,
+        );
+    }
+    draw_filled_rect_mut(
+        &mut image,
+        Rect::at(0, 600).of_size(WIDTH, HEIGHT - 600),
+        Rgba([250, 247, 240, 255]),
+    );
+    let (size, lines) = fitted_title(title, &font, WIDTH as i32 - 220, 5);
+    draw_lines(&mut image, &font, &lines, size, 110, 690, deep);
+    if !author.trim().is_empty() {
+        let author_lines = wrap(author, &font, PxScale::from(50.0), WIDTH as i32 - 220);
+        let grey = Rgba([92, 88, 82, 255]);
+        draw_lines(&mut image, &font, &author_lines, 50.0, 110, 1420, grey);
+    }
+    Ok(image)
+}
+
 fn build_cover(title: &str, subtitle: &str) -> Result<RgbaImage> {
     let font = FontArc::try_from_slice(FONT_BYTES).context("fuente de portada inválida")?;
     let (base, accent) = colors(title);
@@ -151,6 +257,16 @@ fn wrap(text: &str, font: &FontArc, scale: PxScale, max_width: i32) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn designs_render_long_and_empty_texts() {
+        let long = "Crónica extensísima de un viaje interminable ".repeat(8);
+        for variant in 0..DESIGN_COUNT {
+            assert!(render_design_bytes(&long, "", variant).is_ok());
+            assert!(render_design_bytes("", "Autora", variant).is_ok());
+        }
+        assert!(render_design_bytes("Título", "Autora", DESIGN_COUNT).is_err());
+    }
 
     #[test]
     fn generates_a_png_cover() {

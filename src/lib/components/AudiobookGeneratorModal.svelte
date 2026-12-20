@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { convertFileSrc } from "@tauri-apps/api/core";
   import { tick } from "svelte";
   import {
     audiobookCharacters,
+    audiobookOutline,
+    errorMessage,
     ttsCharacterVoices,
     ttsSynthesize,
     voiceClonePreview,
@@ -9,6 +12,7 @@
   import { t, type MessageKey } from "../i18n";
   import type {
     AudiobookCastInput,
+    AudiobookOutlineSection,
     AudiobookScope,
     BookSummary,
     CharacterInfo,
@@ -18,12 +22,12 @@
   } from "../types";
   import Button from "./Button.svelte";
   import Icon from "./Icon.svelte";
+  import Spinner from "./Spinner.svelte";
 
   let {
     open,
     books,
     voices,
-    sections,
     busy = null,
     error = null,
     initialBookId = "",
@@ -36,7 +40,6 @@
     open: boolean;
     books: BookSummary[];
     voices: VoiceDescriptor[];
-    sections: { index: number; title: string }[];
     busy?: string | null;
     error?: string | null;
     initialBookId?: string;
@@ -54,10 +57,16 @@
   } = $props();
 
   let selectedBookId = $state("");
-  let scopeKind = $state<"fullBook" | "chapter" | "selection">("fullBook");
-  let section = $state(0);
-  let rangeStart = $state(0);
-  let rangeEnd = $state(0);
+  let step = $state(0);
+  let outline = $state<AudiobookOutlineSection[]>([]);
+  let outlineLoading = $state(false);
+  let outlineError = $state<string | null>(null);
+  let outlineRequest = 0;
+  /** Índices de sección elegidos para narrar (EPUB). */
+  let chosen = $state<number[]>([]);
+  let pageFrom = $state(1);
+  let pageTo = $state(1);
+  let bodyEl = $state<HTMLElement | null>(null);
   let voiceId = $state("");
   let narrationStyle = $state<NarrationStyle>("neutral");
   let narrationSpeed = $state(1);
@@ -135,30 +144,91 @@
       ? "1×"
       : `${narrationSpeed.toFixed(2).replace(/0$/, "")}×`,
   );
-  let chapterEstimate = $derived.by(() => {
-    if (scopeKind !== "fullBook") return 1;
-    return sections.length;
-  });
-  let summary = $derived.by(() => {
-    if (!selectedVoice) return "";
-    if (chapterEstimate > 0) {
-      return $t("audiobooks.summary", {
-        chapters: chapterEstimate,
-        voice: selectedVoice.name,
-      });
-    }
-    return $t("audiobooks.summaryFallback");
-  });
+  const STEPS: MessageKey[] = [
+    "convert.stepText",
+    "convert.stepVoice",
+    "convert.stepReview",
+  ];
+  // Ritmo medio de las voces incluidas a velocidad 1×.
+  const CHARACTERS_PER_SECOND = 15;
+
+  let book = $derived(books.find((item) => item.id === selectedBookId) ?? null);
+  let paged = $derived(book?.format === "pdf");
+  let selectedSections = $derived(
+    paged
+      ? outline.filter(
+          (item) => item.index + 1 >= pageFrom && item.index + 1 <= pageTo,
+        )
+      : outline.filter((item) => chosen.includes(item.index)),
+  );
+  let lastPage = $derived((outline.at(-1)?.index ?? 0) + 1);
+  let selectedSeconds = $derived(
+    seconds(selectedSections.reduce((sum, item) => sum + item.characters, 0)),
+  );
+  let selectionLabel = $derived(
+    $t(paged ? "convert.selectedPages" : "convert.selected", {
+      count: selectedSections.length,
+      total: outline.length,
+    }),
+  );
+  let canContinue = $derived(
+    step === 0
+      ? selectedSections.length > 0 && !outlineLoading
+      : Boolean(voiceId) && !(multiVoice && castLoading),
+  );
   let generating = $derived(busy === "generate");
 
+  function seconds(characters: number): number {
+    return characters / CHARACTERS_PER_SECOND / (selectedStyle.rate * narrationSpeed);
+  }
+
+  function formatLength(value: number): string {
+    const minutes = Math.max(1, Math.round(value / 60));
+    const hours = Math.floor(minutes / 60);
+    return hours > 0 ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+  }
+
   function currentScope(): AudiobookScope {
-    if (scopeKind === "fullBook") {
-      return { kind: "fullBook" };
+    const sections = selectedSections.map((item) => item.index);
+    if (sections.length === outline.length) return { kind: "fullBook" };
+    if (sections.length === 1) return { kind: "chapter", section: sections[0] };
+    return { kind: "chapters", sections };
+  }
+
+  async function loadOutline(bookId: string) {
+    const request = ++outlineRequest;
+    outline = [];
+    chosen = [];
+    outlineError = null;
+    outlineLoading = true;
+    try {
+      const sections = await audiobookOutline(bookId);
+      if (request !== outlineRequest) return;
+      outline = sections;
+      chooseSuggested();
+      pageFrom = 1;
+      pageTo = (sections.at(-1)?.index ?? 0) + 1;
+    } catch (cause) {
+      if (request === outlineRequest) outlineError = errorMessage(cause);
+    } finally {
+      if (request === outlineRequest) outlineLoading = false;
     }
-    if (scopeKind === "chapter") {
-      return { kind: "chapter", section };
-    }
-    return { kind: "selection", section, start: rangeStart, end: rangeEnd };
+  }
+
+  function chooseSuggested() {
+    const suggested = outline.filter((item) => item.suggested);
+    chosen = (suggested.length > 0 ? suggested : outline).map((item) => item.index);
+  }
+
+  function toggleSection(index: number) {
+    chosen = chosen.includes(index)
+      ? chosen.filter((item) => item !== index)
+      : [...chosen, index];
+  }
+
+  function goToStep(value: number) {
+    step = value;
+    void tick().then(() => bodyEl?.scrollTo({ top: 0 }));
   }
 
   function castName(name: string) {
@@ -192,10 +262,8 @@
       installedVoices.find((voice) => voice.installed)?.id ||
       installedVoices[0]?.id ||
       "";
-    scopeKind = "fullBook";
-    section = 0;
-    rangeStart = 0;
-    rangeEnd = 0;
+    step = 0;
+    if (firstBook) void loadOutline(firstBook);
     narrationStyle = "neutral";
     narrationSpeed = 1;
     previewError = null;
@@ -212,8 +280,7 @@
   $effect(() => {
     if (!open) return;
     if (!books.some((book) => book.id === selectedBookId) && books[0]) {
-      selectedBookId = books[0].id;
-      onBookChange?.(books[0].id);
+      changeBook(books[0].id);
     }
     if (!installedVoices.some((voice) => voice.id === voiceId) && installedVoices[0]) {
       voiceId = installedVoices[0].id;
@@ -235,7 +302,7 @@
   });
 
   $effect(() => {
-    if (!open || !multiVoice) return;
+    if (!open || !multiVoice || selectedSections.length === 0) return;
     const scope = currentScope();
     const bookId = selectedBookId;
     if (!bookId) return;
@@ -313,7 +380,7 @@
 
   function changeBook(value: string) {
     selectedBookId = value;
-    section = 0;
+    void loadOutline(value);
     onBookChange?.(value);
   }
 
@@ -346,7 +413,7 @@
   }
 
   function generate() {
-    if (!selectedBookId || !voiceId) return;
+    if (!selectedBookId || !voiceId || selectedSections.length === 0) return;
     const cast: AudiobookCastInput | null = multiVoice
       ? {
           enabled: true,
@@ -409,124 +476,101 @@
         </button>
       </header>
 
-      <div class="modal-body">
+      <ol class="steps">
+        {#each STEPS as label, index (label)}
+          <li class:current={step === index} class:done={index < step}>
+            <button
+              type="button"
+              disabled={index >= step || generating}
+              aria-current={step === index ? "step" : undefined}
+              onclick={() => goToStep(index)}
+            >
+              <span class="step-mark">
+                {#if index < step}<Icon name="check" size={13} />{:else}{index + 1}{/if}
+              </span>
+              {$t(label)}
+            </button>
+          </li>
+        {/each}
+      </ol>
+
+      <div class="modal-body" bind:this={bodyEl}>
         {#if error}
           <p class="notice" role="alert">{error}</p>
         {/if}
 
-        <label class="field">
-          <span>{$t("audiobooks.stepBook")}</span>
-          <select
-            value={selectedBookId}
-            onchange={(event) => changeBook(event.currentTarget.value)}
-            disabled={generating}
-          >
-            {#each books as book (book.id)}
-              <option value={book.id}>
-                {book.title}{book.author ? ` — ${book.author}` : ""}
-              </option>
-            {/each}
-          </select>
-        </label>
-
-        <div class="field-grid">
-          <label class="field">
-            <span>{$t("audiobooks.stepScope")}</span>
-            <select bind:value={scopeKind} disabled={generating}>
-              <option value="fullBook">{$t("audiobooks.fullBook")}</option>
-              <option value="chapter">{$t("audiobooks.chapterScope")}</option>
-              <option value="selection">{$t("audiobooks.selectionScope")}</option>
-            </select>
-          </label>
-
-          {#if scopeKind !== "fullBook"}
-            <label class="field">
-              <span>{$t("audiobooks.sectionPage")}</span>
-              {#if sections.length > 0}
-                <select bind:value={section} disabled={generating}>
-                  {#each sections as item (item.index)}
-                    <option value={item.index}>{item.index + 1} · {item.title}</option>
-                  {/each}
-                </select>
+        {#if step === 0}
+          <div class="book-row">
+            <span class="book-cover">
+              {#if book?.coverPath}
+                <img src={convertFileSrc(book.coverPath)} alt="" />
               {:else}
-                <input type="number" min="0" bind:value={section} disabled={generating} />
+                <Icon name="book" size={20} />
               {/if}
-            </label>
-          {/if}
-        </div>
-
-        {#if scopeKind === "selection"}
-          <details class="advanced" open>
-            <summary>{$t("audiobooks.advanced")}</summary>
-            <div class="field-grid">
-              <label class="field">
-                <span>{$t("audiobooks.startUtf16")}</span>
-                <input type="number" min="0" bind:value={rangeStart} disabled={generating} />
-              </label>
-              <label class="field">
-                <span>{$t("audiobooks.endUtf16")}</span>
-                <input type="number" min="0" bind:value={rangeEnd} disabled={generating} />
-              </label>
-            </div>
-          </details>
-        {/if}
-
-        <div class="narration-section">
-          <div class="narration-head">
-            <span class="field-label">{$t("audiobooks.narrationStyle")}</span>
-            <span class="narration-current">{styleLabel} · {speedLabel}</span>
-          </div>
-
-          <div
-            class="style-grid"
-            role="radiogroup"
-            aria-label={$t("audiobooks.narrationStyle")}
-          >
-            {#each NARRATION_STYLES as option (option.id)}
-              <button
-                class="style-option"
-                class:active={narrationStyle === option.id}
-                type="button"
-                role="radio"
-                aria-checked={narrationStyle === option.id}
-                onclick={() => (narrationStyle = option.id)}
+            </span>
+            <label class="field">
+              <span>{$t("audiobooks.stepBook")}</span>
+              <select
+                value={selectedBookId}
+                onchange={(event) => changeBook(event.currentTarget.value)}
                 disabled={generating}
               >
-                <span class="style-icon">
-                  <Icon name={option.icon} size={17} />
-                </span>
-                <span class="style-copy">
-                  <strong>{$t(option.titleKey)}</strong>
-                  <small>{$t(option.helpKey)}</small>
-                </span>
-              </button>
-            {/each}
+                {#each books as item (item.id)}
+                  <option value={item.id}>
+                    {item.title}{item.author ? ` — ${item.author}` : ""}
+                  </option>
+                {/each}
+              </select>
+            </label>
           </div>
 
-          <div class="speed-row">
-            <div class="speed-head">
-              <span class="field-label">{$t("audiobooks.baseSpeed")}</span>
-              <strong class="speed-value">{speedLabel}</strong>
+          {#if outlineLoading}
+            <div class="outline-state"><Spinner label={$t("convert.reading")} /></div>
+          {:else if outlineError}
+            <p class="notice" role="alert">{outlineError}</p>
+          {:else if outline.length === 0}
+            <p class="notice">{$t("convert.noText")}</p>
+          {:else if paged}
+            <div class="field-grid">
+              <label class="field">
+                <span>{$t("convert.fromPage")}</span>
+                <input type="number" min="1" max={lastPage} bind:value={pageFrom} />
+              </label>
+              <label class="field">
+                <span>{$t("convert.toPage")}</span>
+                <input type="number" min={pageFrom} max={lastPage} bind:value={pageTo} />
+              </label>
             </div>
-            <input
-              type="range"
-              min="0.75"
-              max="1.5"
-              step="0.05"
-              bind:value={narrationSpeed}
-              disabled={generating}
-              aria-label={$t("audiobooks.baseSpeed")}
-              aria-valuetext={speedLabel}
-            />
-            <div class="speed-scale" aria-hidden="true">
-              <span>0.75×</span>
-              <span>1×</span>
-              <span>1.5×</span>
+          {:else}
+            <div class="outline-head">
+              <span class="field-label">{$t("convert.chapters")}</span>
+              <div class="presets">
+                <button type="button" title={$t("convert.recommendedHelp")} onclick={chooseSuggested}>
+                  {$t("convert.recommended")}
+                </button>
+                <button type="button" onclick={() => (chosen = outline.map((item) => item.index))}>
+                  {$t("convert.wholeBook")}
+                </button>
+                <button type="button" onclick={() => (chosen = [])}>{$t("convert.none")}</button>
+              </div>
             </div>
-            <p class="speed-help">{$t("audiobooks.baseSpeedHelp")}</p>
-          </div>
-        </div>
-
+            <ul class="outline">
+              {#each outline as item (item.index)}
+                <li>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(item.index)}
+                      onchange={() => toggleSection(item.index)}
+                    />
+                    <span>{item.title}</span>
+                    <small>{formatLength(seconds(item.characters))}</small>
+                  </label>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else if step === 1}
         <div class="voice-section">
           <div class="voice-head">
             <span class="field-label">{$t("audiobooks.stepVoice")}</span>
@@ -666,46 +710,115 @@
           {/if}
         </div>
 
-        <div class="summary-box">
-          <span class="summary-icon"><Icon name="chapters" size={19} /></span>
-          <div>
-            <strong>{$t("audiobooks.stepSummary")}</strong>
-            <p>{summary}</p>
-            <p class="summary-extra">
-              {$t("audiobooks.narrationSummary", {
-                style: styleLabel,
-                speed: speedLabel,
-              })}
-            </p>
-            {#if multiVoice && castCharacters.length > 0}
-              <p class="summary-extra">
-                {$t("audiobooks.castSummary", {
-                  count: castCharacters.length,
-                })}
-              </p>
-            {/if}
-            <p class="queue-hint">{$t("audiobooks.queueHint")}</p>
+        <div class="narration-section">
+          <div class="narration-head">
+            <span class="field-label">{$t("audiobooks.narrationStyle")}</span>
+            <span class="narration-current">{styleLabel} · {speedLabel}</span>
+          </div>
+
+          <div
+            class="style-grid"
+            role="radiogroup"
+            aria-label={$t("audiobooks.narrationStyle")}
+          >
+            {#each NARRATION_STYLES as option (option.id)}
+              <button
+                class="style-option"
+                class:active={narrationStyle === option.id}
+                type="button"
+                role="radio"
+                aria-checked={narrationStyle === option.id}
+                onclick={() => (narrationStyle = option.id)}
+                disabled={generating}
+              >
+                <span class="style-icon">
+                  <Icon name={option.icon} size={17} />
+                </span>
+                <span class="style-copy">
+                  <strong>{$t(option.titleKey)}</strong>
+                  <small>{$t(option.helpKey)}</small>
+                </span>
+              </button>
+            {/each}
+          </div>
+
+          <div class="speed-row">
+            <div class="speed-head">
+              <span class="field-label">{$t("audiobooks.baseSpeed")}</span>
+              <strong class="speed-value">{speedLabel}</strong>
+            </div>
+            <input
+              type="range"
+              min="0.75"
+              max="1.5"
+              step="0.05"
+              bind:value={narrationSpeed}
+              disabled={generating}
+              aria-label={$t("audiobooks.baseSpeed")}
+              aria-valuetext={speedLabel}
+            />
+            <div class="speed-scale" aria-hidden="true">
+              <span>0.75×</span>
+              <span>1×</span>
+              <span>1.5×</span>
+            </div>
+            <p class="speed-help">{$t("audiobooks.baseSpeedHelp")}</p>
           </div>
         </div>
+
+        {:else}
+          <dl class="review">
+            <div><dt>{$t("audiobooks.stepBook")}</dt><dd>{book?.title}</dd></div>
+            <div><dt>{$t("convert.stepText")}</dt><dd>{selectionLabel}</dd></div>
+            <div>
+              <dt>{$t("convert.stepVoice")}</dt>
+              <dd>
+                {selectedVoice?.name} · {styleLabel} · {speedLabel}
+                {#if multiVoice && castCharacters.length > 0}
+                  <small>{$t("audiobooks.castSummary", { count: castCharacters.length })}</small>
+                {/if}
+              </dd>
+            </div>
+            <div>
+              <dt>{$t("convert.length")}</dt>
+              <dd>≈ {formatLength(selectedSeconds)}</dd>
+            </div>
+          </dl>
+          <p class="resumable">{$t("convert.resumable")}</p>
+        {/if}
       </div>
 
       <footer class="modal-foot">
-        <Button variant="subtle" onclick={onClose} disabled={generating}>
-          {$t("common.cancel")}
-        </Button>
+        <p class="foot-summary" aria-live="polite">
+          {#if step < 2 && outline.length > 0}
+            <strong>{selectionLabel}</strong>
+            {#if selectedSections.length > 0}
+              <span>{$t("convert.duration", { duration: formatLength(selectedSeconds) })}</span>
+            {/if}
+          {/if}
+        </p>
         <Button
-          variant="primary"
-          onclick={generate}
-          loading={generating}
-          disabled={generating ||
-            (multiVoice && castLoading) ||
-            !selectedBookId ||
-            !voiceId ||
-            books.length === 0}
+          variant="subtle"
+          onclick={() => (step === 0 ? onClose() : goToStep(step - 1))}
+          disabled={generating}
         >
-          <Icon name="sparkles" size={17} />
-          {generating ? $t("audiobooks.starting") : $t("audiobooks.startGeneration")}
+          {step === 0 ? $t("common.cancel") : $t("common.back")}
         </Button>
+        {#if step < 2}
+          <Button variant="primary" onclick={() => goToStep(step + 1)} disabled={!canContinue}>
+            {$t("common.continue")}
+          </Button>
+        {:else}
+          <Button
+            variant="primary"
+            onclick={generate}
+            loading={generating}
+            disabled={generating || !voiceId || selectedSections.length === 0}
+          >
+            <Icon name="sparkles" size={17} />
+            {generating ? $t("audiobooks.starting") : $t("audiobooks.startGeneration")}
+          </Button>
+        {/if}
       </footer>
     </div>
   </div>
@@ -842,6 +955,7 @@
   .field,
   .field-grid {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
 
@@ -861,6 +975,8 @@
 
   .field select,
   .field input {
+    width: 100%;
+    min-width: 0;
     min-height: 42px;
     padding: 0.5rem 0.65rem;
     border: 1px solid var(--border);
@@ -869,24 +985,6 @@
     color: var(--text);
     font: inherit;
     font-size: 0.85rem;
-  }
-
-  .advanced {
-    border: 1px solid var(--border);
-    border-radius: 11px;
-    background: var(--surface-2);
-  }
-
-  .advanced summary {
-    padding: 10px 12px;
-    color: var(--muted);
-    font-size: 0.75rem;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .advanced .field-grid {
-    padding: 0 12px 12px;
   }
 
   .narration-section {
@@ -1373,52 +1471,6 @@
     }
   }
 
-  .summary-box {
-    display: flex;
-    align-items: flex-start;
-    gap: 11px;
-    padding: 12px 14px;
-    border: 1px solid var(--accent-line);
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 6%, var(--surface));
-  }
-
-  .summary-icon {
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    width: 32px;
-    height: 32px;
-    border-radius: 9px;
-    background: var(--surface);
-    color: var(--accent);
-  }
-
-  .summary-box strong {
-    display: block;
-    font-size: 0.78rem;
-    font-weight: 650;
-  }
-
-  .summary-box p {
-    margin: 2px 0 0;
-    color: var(--muted);
-    font-size: 0.74rem;
-    line-height: 1.4;
-  }
-
-  .summary-box .summary-extra {
-    margin-top: 3px;
-    color: var(--accent);
-    font-size: 0.68rem;
-  }
-
-  .summary-box .queue-hint {
-    margin-top: 2px;
-    color: var(--muted);
-    font-size: 0.65rem;
-  }
-
   .modal-foot {
     display: flex;
     align-items: center;
@@ -1506,6 +1558,244 @@
     .switch,
     .switch span {
       transition: none;
+    }
+  }
+
+  .steps {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 6px;
+    margin: 0;
+    padding: 12px 22px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    list-style: none;
+  }
+
+  .steps li {
+    flex: 1;
+  }
+
+  .steps button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 36px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    opacity: 1;
+    text-align: left;
+  }
+
+  .steps .current button {
+    color: var(--text);
+  }
+
+  .steps .done button {
+    cursor: pointer;
+  }
+
+  .step-mark {
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--surface-3);
+    font-size: 0.72rem;
+  }
+
+  .steps .current .step-mark,
+  .steps .done .step-mark {
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+
+  .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .book-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .book-row .field {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .book-cover {
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 48px;
+    height: 70px;
+    overflow: hidden;
+    border-radius: 7px;
+    background: var(--surface-3);
+    color: var(--muted);
+  }
+
+  .book-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .outline-state {
+    display: grid;
+    place-items: center;
+    min-height: 160px;
+  }
+
+  .outline-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .presets {
+    display: flex;
+    gap: 6px;
+  }
+
+  .presets button {
+    min-height: 34px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .outline {
+    margin: -6px 0 0;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    list-style: none;
+  }
+
+  .outline li + li {
+    border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  }
+
+  .outline label {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+    padding: 6px 14px;
+    font-size: 0.84rem;
+    cursor: pointer;
+  }
+
+  .outline input {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 18px;
+    min-height: 0;
+    accent-color: var(--accent);
+  }
+
+  .outline span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .outline small {
+    color: var(--muted);
+    font-size: 0.74rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .review {
+    margin: 0;
+  }
+
+  .review div {
+    display: grid;
+    grid-template-columns: 9rem 1fr;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    font-size: 0.86rem;
+  }
+
+  .review dt {
+    color: var(--muted);
+  }
+
+  .review dd {
+    margin: 0;
+    font-weight: 600;
+  }
+
+  .review small {
+    display: block;
+    color: var(--muted);
+    font-weight: 400;
+  }
+
+  .resumable {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+    line-height: 1.5;
+  }
+
+  .foot-summary {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.74rem;
+  }
+
+  .foot-summary strong {
+    color: var(--text);
+  }
+
+  @media (max-width: 640px) {
+    .steps {
+      padding-inline: 16px;
+    }
+
+    .modal-foot {
+      flex-wrap: wrap;
+    }
+
+    .foot-summary {
+      flex: 1 0 100%;
+      flex-direction: row;
+      justify-content: space-between;
+    }
+
+    .foot-summary:empty {
+      display: none;
+    }
+
+    .review div {
+      grid-template-columns: 1fr;
+      gap: 2px;
     }
   }
 </style>

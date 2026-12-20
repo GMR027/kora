@@ -211,7 +211,6 @@
   let whisperModels = $state<WhisperModelInfo[]>([]);
   let whisperProgress = $state<Record<string, number>>({});
 
-  let sections = $state<{ index: number; title: string }[]>([]);
   let chapters = $state<AudiobookChapterInfo[]>([]);
   let modalChapters = $state<AudiobookChapterInfo[]>([]);
   let modalChapterId = $state<string | null>(null);
@@ -308,6 +307,8 @@
 
   let hiddenProgress = $state(false);
   let activeTaskStartedAt = $state<number | null>(null);
+  /** Primer avance visto: una tarea reanudada no empieza en el 0 %. */
+  let etaBase = $state<{ at: number; percent: number } | null>(null);
   let activeTaskTitleOverride = $state<string | null>(null);
   let activeTaskVoiceOverride = $state<string | null>(null);
   let activeTaskCoverOverride = $state<string | null>(null);
@@ -617,16 +618,18 @@
   let etaSeconds = $derived.by(() => {
     if (
       !progress ||
-      !activeTaskStartedAt ||
-      progress.percent < 3 ||
+      !etaBase ||
+      progress.percent - etaBase.percent < 2 ||
       progress.percent >= 100
     ) {
       return 0;
     }
-    const elapsed = Math.max(0, (clock - activeTaskStartedAt) / 1000);
+    const elapsed = Math.max(0, (clock - etaBase.at) / 1000);
     return Math.max(
       0,
-      Math.round((elapsed * (100 - progress.percent)) / progress.percent),
+      Math.round(
+        (elapsed * (100 - progress.percent)) / (progress.percent - etaBase.percent),
+      ),
     );
   });
   let activeTaskVisible = $derived(progress !== null && !hiddenProgress);
@@ -796,10 +799,8 @@
 
       if (bookList.length === 0) {
         selectedBookId = "";
-        sections = [];
       } else if (!bookList.some((book) => book.id === selectedBookId)) {
         selectedBookId = bookList[0].id;
-        void loadSections(bookList[0].id);
       }
     } catch (cause) {
       error = errorMessage(cause);
@@ -813,6 +814,8 @@
       return;
     }
     intentHandled = true;
+    // Se lee antes de consumir la intención: al consumirla, la prop se vacía.
+    const requestedBookId = initialBookId;
     onIntentConsumed?.();
     if (books.length === 0) {
       error = translate("audiobooks.empty");
@@ -823,11 +826,10 @@
       return;
     }
     const bookId =
-      initialBookId && books.some((book) => book.id === initialBookId)
-        ? initialBookId
+      requestedBookId && books.some((book) => book.id === requestedBookId)
+        ? requestedBookId
         : books[0].id;
     selectedBookId = bookId;
-    void loadSections(bookId);
     openGenerator();
   });
 
@@ -1042,9 +1044,13 @@
           previous?.phase === "cancelled"
         ) {
           activeTaskStartedAt = Date.now();
+          etaBase = null;
           hiddenProgress = false;
         }
         clock = Date.now();
+        if (!etaBase && payload.percent > 0) {
+          etaBase = { at: clock, percent: payload.percent };
+        }
         if (
           payload.phase === "done" ||
           payload.phase === "error" ||
@@ -1068,6 +1074,7 @@
             ) {
               progress = null;
               activeTaskStartedAt = null;
+              etaBase = null;
               activeTaskTitleOverride = null;
               activeTaskVoiceOverride = null;
               activeTaskCoverOverride = null;
@@ -1178,23 +1185,8 @@
     );
   }
 
-  async function loadSections(bookId: string) {
-    sections = [];
-    if (!bookId) return;
-    try {
-      const session = await readerOpen(bookId);
-      sections = session.document.sections.map((item, index) => ({
-        index,
-        title: item.title ?? translate("audiobooks.sectionPage") + ` ${index + 1}`,
-      }));
-    } catch {
-      sections = [];
-    }
-  }
-
-  async function onBookChange(value: string) {
+  function onBookChange(value: string) {
     selectedBookId = value;
-    await loadSections(value);
   }
 
   async function loadChapters(audiobookId: string | null | undefined) {
@@ -2604,6 +2596,9 @@
     if (scope.kind === "chapter") {
       return translate("audiobooks.chapterNumber", { number: scope.section + 1 });
     }
+    if (scope.kind === "chapters") {
+      return translate("audiobooks.chaptersCount", { count: scope.sections.length });
+    }
     return translate("audiobooks.selectionScope");
   }
 
@@ -3694,7 +3689,6 @@
   open={generateOpen}
   {books}
   {voices}
-  {sections}
   busy={busy}
   error={error}
   initialBookId={selectedBookId}

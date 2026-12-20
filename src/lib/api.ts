@@ -90,6 +90,8 @@ import type {
   AudiobookCapabilities,
   AudiobookCastInput,
   AudiobookGenerationView,
+  AudiobookOutlineSection,
+  CoverCandidate,
   AudiobookInfo,
   AudiobookScope,
   AudiobookTextLocator,
@@ -260,6 +262,12 @@ export const libraryEnsureCover = (bookId: string) =>
 
 export const libraryReplaceCover = (bookId: string, source: string) =>
   invoke<BookSummary>("library_replace_cover", { bookId, source });
+
+export const libraryCoverCandidates = (bookId: string) =>
+  invoke<CoverCandidate[]>("library_cover_candidates", { bookId });
+
+export const librarySetCover = (bookId: string, choice: string) =>
+  invoke<BookSummary>("library_set_cover", { bookId, choice });
 
 export const libraryAssignCategory = (bookId: string, categoryId: string) =>
   invoke<void>("library_assign_category", { bookId, categoryId });
@@ -911,6 +919,9 @@ export const audiobookCharacters = (
   bookId: string,
   scope: AudiobookScope,
 ) => invoke<CharacterInfo[]>("audiobook_characters", { bookId, scope });
+
+export const audiobookOutline = (bookId: string) =>
+  invoke<AudiobookOutlineSection[]>("audiobook_outline", { bookId });
 
 export const audiobookQueueStatus = () =>
   invoke<AudiobookGenerationView>("audiobook_queue_status");

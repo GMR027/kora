@@ -68,6 +68,19 @@ pub struct AudiobookInfo {
     pub favorite: bool,
     pub audio_only: bool,
     pub category_ids: Vec<String>,
+    /// Capítulos ya narrados de una generación interrumpida.
+    pub saved_chapters: usize,
+}
+
+/// Capítulo de un libro con la información necesaria para decidir si se narra.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineSection {
+    pub index: usize,
+    pub title: String,
+    pub characters: usize,
+    /// Falso para portadillas, créditos e índices, que rara vez se escuchan.
+    pub suggested: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1106,6 +1119,51 @@ pub async fn audiobook_characters(
     Ok(characters)
 }
 
+/// Índice del libro con el texto de cada capítulo medido, para elegir qué
+/// narrar y estimar la duración antes de empezar.
+#[tauri::command]
+pub async fn audiobook_outline(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<OutlineSection>> {
+    let book = owned_book(&state, &book_id).await?;
+    let sections = resolve_sections(&state, &book, &AudiobookScope::FullBook).await?;
+    let paged = book.format == crate::storage::BookFormat::Pdf;
+    Ok(sections
+        .into_iter()
+        .map(|section| {
+            let characters = section.utf16_len();
+            OutlineSection {
+                index: section.section,
+                suggested: paged || is_body_text(&section.title, characters),
+                title: section.title,
+                characters,
+            }
+        })
+        .collect())
+}
+
+fn is_body_text(title: &str, characters: usize) -> bool {
+    const SKIPPED: [&str; 14] = [
+        "copyright",
+        "créditos",
+        "creditos",
+        "derechos de autor",
+        "página legal",
+        "índice",
+        "indice",
+        "contenido",
+        "contents",
+        "table of contents",
+        "portada",
+        "cover",
+        "title page",
+        "portadilla",
+    ];
+    let title = title.trim().to_lowercase();
+    characters >= 120 && !SKIPPED.contains(&title.as_str())
+}
+
 /// Devuelve la línea de tiempo karaoke del capítulo indicado. Los tiempos de
 /// las líneas son relativos al inicio del capítulo; `startMs` y `endMs` de la
 /// respuesta son absolutos dentro del audiolibro.
@@ -1389,6 +1447,10 @@ pub async fn delete_audiobook(state: State<'_, AppState>, audiobook_id: String) 
     let listener = state.voice_marks.clone();
     let _ = tokio::task::spawn_blocking(move || listener.stop()).await;
     state.storage.audiobooks.delete(&audiobook.id).await?;
+    let _ = std::fs::remove_dir_all(crate::audiobooks::checkpoint::workspace(
+        &state.layout.root,
+        &audiobook.id,
+    ));
 
     for marker in &voice_markers {
         let path = crate::annotations::note_audio_path(state.storage.layout(), &marker.id);
@@ -1871,6 +1933,16 @@ async fn info_for(
         favorite: state.storage.audiobooks.is_favorite(&audiobook.id).await?,
         audio_only: book.as_ref().map(|book| book.audio_only).unwrap_or(false),
         category_ids,
+        saved_chapters: if matches!(
+            audiobook.status,
+            AudiobookStatus::Failed | AudiobookStatus::Cancelled
+        ) {
+            crate::audiobooks::checkpoint::saved_chapters(
+                &crate::audiobooks::checkpoint::workspace(&state.layout.root, &audiobook.id),
+            )
+        } else {
+            0
+        },
     })
 }
 

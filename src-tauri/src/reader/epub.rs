@@ -259,6 +259,39 @@ fn cover(epub: &Epub) -> Option<CoverImage> {
     Some(CoverImage { bytes, extension })
 }
 
+const MAX_COVER_CHOICES: usize = 9;
+const MIN_COVER_SIDE: u32 = 180;
+
+/// Imágenes del EPUB que pueden servir de portada: primero la declarada y
+/// después el resto en el orden del manifiesto, sin iconos ni adornos.
+pub fn cover_images(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let epub = open_epub(path)?;
+    let declared = cover(&epub).or_else(|| first_page_image(&epub));
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in epub.manifest().images() {
+        if image_extension(entry.media_type()).is_none() {
+            continue;
+        }
+        let Ok(bytes) = entry.read_bytes() else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+            continue;
+        }
+        let is_declared = declared.as_ref().is_some_and(|cover| cover.bytes == bytes);
+        let large_enough = crate::covers::dimensions(&bytes)
+            .is_some_and(|(width, height)| width.min(height) >= MIN_COVER_SIDE);
+        let href = entry.href().as_str().to_string();
+        if is_declared {
+            images.insert(0, (href, bytes));
+        } else if large_enough && images.len() < MAX_COVER_CHOICES {
+            images.push((href, bytes));
+        }
+    }
+    images.truncate(MAX_COVER_CHOICES);
+    Ok(images)
+}
+
 /// Si el EPUB no declara portada, usa la primera imagen de la primera página
 /// como aproximación visual a esa portada.
 fn first_page_image(epub: &Epub) -> Option<CoverImage> {

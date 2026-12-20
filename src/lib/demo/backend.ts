@@ -701,6 +701,11 @@ let demoClassificationConfig: ClassificationConfig = {
 };
 const pdfCache = new Map<string, Uint8Array>();
 const coverOverrides = new Map<string, string>();
+const demoCoverDesigns: DemoBookSeed["palette"][] = [
+  ["#3a2a22", "#9c6b4a", "#f7ead6"],
+  ["#f4ecdd", "#e6d8bf", "#33261d"],
+  ["#1f3a44", "#4f8a8b", "#f1f6f4"],
+];
 const chapterOverrides = new Map<string, ChapterEditInput[]>();
 const callbacks = new Map<number, (message: unknown) => void>();
 const listeners = new Map<string, Set<number>>();
@@ -3799,6 +3804,33 @@ async function invoke(command: string, args: Args = {}): Promise<unknown> {
       return clone(book);
     }
 
+    case "library_cover_candidates": {
+      const seed = findBookSeed(args.bookId);
+      if (!seed) return [];
+      return [
+        { id: "embedded:0", kind: "embedded", position: 0, preview: coverDataUri(seed) },
+        ...demoCoverDesigns.map((palette, position) => ({
+          id: `design:${position}`,
+          kind: "design",
+          position,
+          preview: coverDataUri({ ...seed, palette }),
+        })),
+      ];
+    }
+
+    case "library_set_cover": {
+      const seed = findBookSeed(args.bookId);
+      const book = state.books.find((item) => item.id === args.bookId);
+      if (seed && book) {
+        const [kind, position] = String(args.choice ?? "").split(":");
+        const palette = demoCoverDesigns[Number(position)] ?? seed.palette;
+        const cover = coverDataUri(kind === "design" ? { ...seed, palette } : seed);
+        coverOverrides.set(seed.id, cover);
+        book.coverPath = cover;
+      }
+      return updateBook(args.bookId, {});
+    }
+
     case "library_replace_cover": {
       const seed = findBookSeed(args.bookId);
       const book = state.books.find((item) => item.id === args.bookId);
@@ -4594,6 +4626,15 @@ async function invoke(command: string, args: Args = {}): Promise<unknown> {
         book: { id: book.id, title: book.title },
         audiobook: { id: audiobook.id },
       } satisfies WeaveResult;
+    }
+
+    case "audiobook_outline": {
+      const seed = findChapterSeed(String(args.bookId ?? ""));
+      if (!seed) return [];
+      return chaptersFor(seed).map((chapter, index) => {
+        const characters = chapterText(seed, index).length;
+        return { index, title: chapter.title, characters, suggested: characters >= 120 };
+      });
     }
 
     case "audiobook_characters": {

@@ -1,36 +1,35 @@
 <script lang="ts">
   import { convertFileSrc } from "@tauri-apps/api/core";
+  import { save } from "@tauri-apps/plugin-dialog";
   import { onDestroy } from "svelte";
   import {
-    addExtract,
     addNote,
-    addReaction,
     addVoiceNote,
     cancelVoiceNoteRecording,
     deleteAnnotation,
     errorMessage,
+    exportNotes,
     listAnnotations,
     reactionMap,
-    searchExtracts,
     startVoiceNoteRecording,
+    updateExtract,
     updateMarker,
     updateNote,
   } from "../api";
+  import { markerColors, reactionOptions } from "../annotations";
+  import { formatDate, t, translate } from "../i18n";
+  import { notifySuccess } from "../toast";
   import type {
-    Annotation,
     AnnotationAnchor,
-    AnnotationKind,
-    Extract,
+    AnnotationEntry,
     Note,
-    Reaction,
     ReactionBucket,
-    ReactionKind,
-    VoiceNote,
   } from "../types";
   import Icon from "./Icon.svelte";
   import RichNoteEditor from "./RichNoteEditor.svelte";
 
   type Tab = "marker" | "note" | "extract" | "reaction";
+  type Filter = "all" | "bookmark" | Tab;
 
   interface Props {
     bookId: string;
@@ -39,20 +38,19 @@
     sectionCount: number;
     sections: { index: number; title: string }[];
     currentSection: number;
-    annotations: Annotation[];
     anchor: AnnotationAnchor;
     open: boolean;
-    initialTab?: Tab;
+    /** Filtro con el que se abre el panel; sin valor muestra todo. */
+    initialTab?: Tab | null;
     refreshToken?: number;
     recordToken?: number;
+    /** Al incrementarse abre el editor de notas aunque el panel esté cerrado. */
+    composeToken?: number;
     onClose: () => void;
+    onComposerClose?: () => void;
     onJump: (section: number, offset: number) => void;
     onRefreshMarkers: () => void | Promise<void>;
     onAddMarker: () => void;
-    onMarkSelection: (kind: AnnotationKind, color: string) => void | Promise<void>;
-    onCopyQuote?: () => void;
-    onLookup?: () => void;
-    onListenSelection?: () => void;
     onError: (message: string) => void;
   }
 
@@ -63,134 +61,134 @@
     sectionCount,
     sections,
     currentSection,
-    annotations,
     anchor,
     open,
-    initialTab = "marker",
+    initialTab = null,
     refreshToken = 0,
     recordToken = 0,
+    composeToken = 0,
     onClose,
+    onComposerClose,
     onJump,
     onRefreshMarkers,
     onAddMarker,
-    onMarkSelection,
-    onCopyQuote,
-    onLookup,
-    onListenSelection,
     onError,
   }: Props = $props();
 
-  const markerPalette = [
-    "#ffd166",
-    "#8ecae6",
-    "#b7e4c7",
-    "#ffb4a2",
-    "#cdb4db",
-    "#f4a261",
-    "#90be6d",
-    "#e9c46a",
-  ];
+  const UNDO_MS = 6000;
 
-  const reactionKinds: {
-    kind: ReactionKind;
-    emoji: string;
-    label: string;
-  }[] = [
-    { kind: "like", emoji: "👍", label: "Me gusta" },
-    { kind: "surprise", emoji: "😮", label: "Sorpresa" },
-    { kind: "tension", emoji: "😬", label: "Tensión" },
-    { kind: "boredom", emoji: "😴", label: "Aburrimiento" },
-    { kind: "emotion", emoji: "🥹", label: "Emoción" },
-  ];
-
-  let activeTab = $state<Tab>("marker");
-  let notes = $state<Note[]>([]);
-  let voiceNotes = $state<VoiceNote[]>([]);
-  let extracts = $state<Extract[]>([]);
-  let reactions = $state<Reaction[]>([]);
+  let entries = $state<AnnotationEntry[]>([]);
   let buckets = $state<ReactionBucket[]>([]);
   let loading = $state(false);
   let localError = $state<string | null>(null);
-  let extractQuery = $state("");
-  let filterQuery = $state("");
-  let markColor = $state(markerPalette[0]);
-  let editingNote = $state<Note | null>(null);
+  let filter = $state<Filter>("all");
+  let colorFilter = $state<string | null>(null);
+  let sort = $state<"position" | "date">("position");
+  let query = $state("");
+  let editingId = $state<string | null>(null);
+  let editText = $state("");
   let composerOpen = $state(false);
-  let viewingNote = $state<Note | null>(null);
-  let expandedMarker = $state<string | null>(null);
+  let editingNote = $state<Note | null>(null);
   let recording = $state(false);
   let recordSeconds = $state(0);
   let recordTimer: ReturnType<typeof setInterval> | undefined;
-  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Borrado diferido: hasta que vence el plazo nada se toca en disco. */
+  let removing = $state<AnnotationEntry | null>(null);
+  let removeTimer: ReturnType<typeof setTimeout> | undefined;
   let lastRefresh = 0;
   let lastRecord = 0;
+  let lastCompose = 0;
+  let wasOpen = false;
   let lastBook = "";
-  let lastInitialTab: Tab | null = null;
+  let request = 0;
 
   let sectionTitles = $derived(
     new Map(sections.map((section) => [section.index, section.title])),
   );
-  let noteCount = $derived(notes.length + voiceNotes.length);
-  let filteredAnnotations = $derived(
-    annotations.filter((marker) => matches(marker.text, marker.note, marker.chapterIndex)),
+  let live = $derived(
+    entries.filter((entry) => entry.data.id !== removing?.data.id),
   );
-  let filteredNotes = $derived(
-    notes.filter((note) => matches(note.title, note.body, note.text, note.chapterIndex)),
+  let counts = $derived.by(() => {
+    const result: Record<Filter, number> = {
+      all: live.length,
+      marker: 0,
+      bookmark: 0,
+      note: 0,
+      extract: 0,
+      reaction: 0,
+    };
+    for (const entry of live) result[filterOf(entry)] += 1;
+    return result;
+  });
+  let usedColors = $derived(
+    markerColors.filter((color) =>
+      live.some((entry) => filterOf(entry) === "marker" && colorOf(entry) === color.value),
+    ),
   );
-  let filteredVoiceNotes = $derived(
-    voiceNotes.filter((note) => matches(note.text, note.chapterIndex)),
-  );
-  let filteredExtracts = $derived(
-    extracts.filter((extract) => matches(extract.text, extract.note, extract.citation)),
-  );
-  let filteredReactions = $derived(
-    reactions.filter((reaction) => matches(reaction.text, reaction.chapterIndex)),
-  );
-  function matches(...values: (string | number | null | undefined)[]): boolean {
-    const needle = filterQuery.trim().toLocaleLowerCase();
-    if (!needle) return true;
-    return values
-      .filter((value) => value != null)
-      .some((value) => String(value).toLocaleLowerCase().includes(needle));
-  }
-  let maxReaction = $derived(
-    Math.max(1, ...buckets.map((bucket) => bucket.total)),
-  );
-  let heatmap = $derived(
-    Array.from({ length: Math.max(0, sectionCount) }, (_, index) => {
-      const bucket = buckets.find((item) => item.chapterIndex === index);
-      return {
-        index,
-        total: bucket?.total ?? 0,
-        bucket,
-      };
-    }),
-  );
+  let visible = $derived.by(() => {
+    const needle = fold(query.trim());
+    const result = live.filter((entry) => {
+      if (filter !== "all" && filterOf(entry) !== filter) return false;
+      if (colorFilter && colorOf(entry) !== colorFilter) return false;
+      return !needle || fold(searchText(entry)).includes(needle);
+    });
+    return result.sort((left, right) =>
+      sort === "date"
+        ? right.data.createdAt.localeCompare(left.data.createdAt)
+        : (left.data.chapterIndex ?? 0) - (right.data.chapterIndex ?? 0) ||
+          (left.data.offsetStart ?? 0) - (right.data.offsetStart ?? 0) ||
+          left.data.createdAt.localeCompare(right.data.createdAt),
+    );
+  });
+  let groups = $derived.by(() => {
+    if (sort === "date") return [{ key: "all", title: null, items: visible }];
+    const result: { key: string; title: string | null; items: AnnotationEntry[] }[] = [];
+    for (const entry of visible) {
+      const section = entry.data.chapterIndex ?? 0;
+      const last = result.at(-1);
+      if (last?.key === String(section)) last.items.push(entry);
+      else
+        result.push({
+          key: String(section),
+          title: sectionTitle(section),
+          items: [entry],
+        });
+    }
+    return result;
+  });
+  let maxReaction = $derived(Math.max(1, ...buckets.map((bucket) => bucket.total)));
+  let heatmap = $derived.by(() => {
+    const bySection = new Map(buckets.map((bucket) => [bucket.chapterIndex, bucket]));
+    return Array.from({ length: Math.max(0, sectionCount) }, (_, index) => ({
+      index,
+      bucket: bySection.get(index),
+    }));
+  });
 
   $effect(() => {
-    if (!open || !bookId) {
-      lastBook = "";
-      lastInitialTab = null;
-      return;
+    const justOpened = open && (!wasOpen || lastBook !== bookId);
+    const justClosed = !open && wasOpen;
+    wasOpen = open;
+    lastBook = bookId;
+    if (justOpened) {
+      filter = initialTab ?? "all";
+      colorFilter = null;
+      query = "";
+      editingId = null;
+      void refresh();
     }
-    if (lastBook !== bookId || lastInitialTab !== initialTab) {
-      lastBook = bookId;
-      lastInitialTab = initialTab;
-      activeTab = initialTab;
-      void refreshAll();
+    if (justClosed) {
+      closeComposer();
+      void commitRemoval();
+      if (recording) cancelRecording();
     }
   });
 
   $effect(() => {
     if (refreshToken !== lastRefresh) {
       lastRefresh = refreshToken;
-      if (open) void refreshAll();
+      if (open) void refresh();
     }
-  });
-
-  $effect(() => {
-    // Cada pasaje nuevo vuelve al color inicial del resaltador.
-    if (anchor.text) markColor = markerPalette[0];
   });
 
   $effect(() => {
@@ -201,201 +199,193 @@
   });
 
   $effect(() => {
-    if (!open) {
-      closeModal();
-      if (recording) {
-        void cancelVoiceNoteRecording();
-        stopRecordTimer();
-        recording = false;
-      }
+    if (composeToken !== lastCompose) {
+      lastCompose = composeToken;
+      localError = null;
+      editingNote = null;
+      composerOpen = true;
     }
   });
 
   onDestroy(() => {
     stopRecordTimer();
-    if (searchTimer) clearTimeout(searchTimer);
     if (recording) void cancelVoiceNoteRecording();
+    void commitRemoval();
   });
 
-  async function refreshAll() {
+  function fold(value: string): string {
+    return value
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLocaleLowerCase();
+  }
+
+  function filterOf(entry: AnnotationEntry): Exclude<Filter, "all"> {
+    if (entry.type === "marker") {
+      return entry.data.kind === "bookmark" ? "bookmark" : "marker";
+    }
+    return entry.type === "voice_note" ? "note" : entry.type;
+  }
+
+  function colorOf(entry: AnnotationEntry): string | null {
+    return entry.type === "marker"
+      ? (entry.data.color ?? markerColors[0].value)
+      : null;
+  }
+
+  function searchText(entry: AnnotationEntry): string {
+    const { data } = entry;
+    const parts: (string | null | undefined)[] = [
+      data.text,
+      sectionTitle(data.chapterIndex ?? 0),
+    ];
+    if (entry.type === "marker" || entry.type === "extract") parts.push(entry.data.note);
+    if (entry.type === "extract") parts.push(entry.data.citation);
+    if (entry.type === "note") parts.push(entry.data.title, entry.data.body);
+    if (entry.type === "voice_note") parts.push(entry.data.transcript, entry.data.quote);
+    return parts.filter(Boolean).join(" ");
+  }
+
+  function fail(cause: unknown) {
+    localError = errorMessage(cause);
+    onError(localError);
+  }
+
+  async function refresh() {
     if (!bookId) return;
-    loading = true;
+    const current = ++request;
+    loading = entries.length === 0;
     localError = null;
     try {
-      const [noteEntries, voiceEntries, reactionEntries, map] =
-        await Promise.all([
-          listAnnotations(bookId, "note"),
-          listAnnotations(bookId, "voice_note"),
-          listAnnotations(bookId, "reaction"),
-          reactionMap(bookId),
-        ]);
-      notes = noteEntries.flatMap((entry) =>
-        entry.type === "note" ? [entry.data] : [],
-      );
-      voiceNotes = voiceEntries.flatMap((entry) =>
-        entry.type === "voice_note" ? [entry.data] : [],
-      );
-      reactions = reactionEntries.flatMap((entry) =>
-        entry.type === "reaction" ? [entry.data] : [],
-      );
+      const [list, map] = await Promise.all([
+        listAnnotations(bookId, "all"),
+        reactionMap(bookId),
+      ]);
+      if (current !== request) return;
+      entries = list;
       buckets = map;
-      await loadExtracts();
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      if (current === request) fail(cause);
     } finally {
-      loading = false;
+      if (current === request) loading = false;
     }
-  }
-
-  async function loadExtracts() {
-    try {
-      if (extractQuery.trim()) {
-        extracts = await searchExtracts(extractQuery.trim(), bookId, 200);
-      } else {
-        const entries = await listAnnotations(bookId, "extract");
-        extracts = entries.flatMap((entry) =>
-          entry.type === "extract" ? [entry.data] : [],
-        );
-      }
-    } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
-    }
-  }
-
-  function onExtractInput() {
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void loadExtracts(), 250);
   }
 
   function sectionTitle(index: number): string {
     return (
       sectionTitles.get(index) ??
-      (format === "pdf" ? `Página ${index + 1}` : `Sección ${index + 1}`)
+      translate(format === "pdf" ? "annot.page" : "annot.section", {
+        number: index + 1,
+      })
     );
   }
 
-  function jump(section: number | null | undefined, offset: number | null | undefined) {
-    onJump(Math.max(0, section ?? 0), Math.max(0, offset ?? 0));
+  function jump(entry: AnnotationEntry) {
+    onJump(
+      Math.max(0, entry.data.chapterIndex ?? 0),
+      Math.max(0, entry.data.offsetStart ?? 0),
+    );
+    // En el móvil el panel tapa la página: ir al pasaje implica cerrarlo.
+    if (window.matchMedia("(max-width: 900px)").matches) onClose();
   }
 
-  function openComposer() {
-    localError = null;
-    composerOpen = true;
-    editingNote = null;
-    viewingNote = null;
+  function resetFilters() {
+    filter = "all";
+    colorFilter = null;
+    query = "";
   }
 
-  function openEditor(note: Note) {
-    localError = null;
-    editingNote = note;
-    composerOpen = false;
-    viewingNote = null;
-  }
-
-  function openViewer(note: Note) {
-    localError = null;
-    viewingNote = note;
+  function closeComposer() {
+    if (composerOpen) onComposerClose?.();
     composerOpen = false;
     editingNote = null;
   }
 
-  function closeModal() {
-    composerOpen = false;
-    editingNote = null;
-    viewingNote = null;
-    localError = null;
-  }
-
-  async function saveNewNote(payload: {
-    title: string | null;
-    contentJson: string;
-    plainText: string;
-  }) {
-    try {
-      await addNote({
-        bookId,
-        chapterIndex: anchor.section,
-        offsetStart: anchor.offsetStart,
-        offsetEnd: anchor.offsetEnd,
-        text: anchor.text.trim() || null,
-        title: payload.title,
-        contentJson: payload.contentJson,
-        plainText: payload.plainText,
-      });
-      closeModal();
-      await refreshAll();
-      activeTab = "note";
-    } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
-    }
-  }
-
-  async function saveEditedNote(payload: {
-    title: string | null;
-    contentJson: string;
-    plainText: string;
-  }) {
-    if (!editingNote) return;
-    try {
-      await updateNote({
-        noteId: editingNote.id,
-        title: payload.title,
-        contentJson: payload.contentJson,
-        plainText: payload.plainText,
-      });
-      closeModal();
-      await refreshAll();
-      activeTab = "note";
-    } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
-    }
-  }
-
-  async function createExtract() {
-    if (!anchor.text.trim()) {
-      localError = "Selecciona un pasaje de texto para crear un extracto.";
-      onError(localError);
+  function startEdit(entry: AnnotationEntry) {
+    if (entry.type === "note") {
+      composerOpen = false;
+      editingNote = entry.data;
       return;
     }
+    if (entry.type !== "marker" && entry.type !== "extract") return;
+    editingId = entry.data.id;
+    editText = entry.data.note ?? "";
+  }
+
+  async function saveEdit(entry: AnnotationEntry) {
+    const note = editText.trim() || null;
     try {
-      await addExtract({
-        bookId,
-        chapterIndex: anchor.section,
-        offsetStart: anchor.offsetStart,
-        offsetEnd: anchor.offsetEnd,
-        text: anchor.text.trim(),
-        note: null,
-        citation: null,
-      });
-      await refreshAll();
-      await onRefreshMarkers();
-      activeTab = "extract";
+      if (entry.type === "marker") {
+        await updateMarker(entry.data.id, colorOf(entry) ?? markerColors[0].value, note);
+      } else if (entry.type === "extract") {
+        await updateExtract(entry.data.id, note, entry.data.citation);
+      }
+      editingId = null;
+      await Promise.all([refresh(), onRefreshMarkers()]);
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      fail(cause);
     }
   }
 
-  async function react(kind: ReactionKind) {
+  async function changeColor(entry: AnnotationEntry, color: string) {
+    if (entry.type !== "marker") return;
     try {
-      await addReaction({
-        bookId,
-        chapterIndex: anchor.section,
-        offsetStart: anchor.offsetStart,
-        offsetEnd: anchor.offsetEnd,
-        kind,
-        text: null,
-      });
-      await refreshAll();
-      await onRefreshMarkers();
-      activeTab = "reaction";
+      await updateMarker(entry.data.id, color, entry.data.note);
+      await Promise.all([refresh(), onRefreshMarkers()]);
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      fail(cause);
+    }
+  }
+
+  async function saveNote(payload: {
+    title: string | null;
+    contentJson: string;
+    plainText: string;
+  }) {
+    try {
+      if (editingNote) {
+        await updateNote({ noteId: editingNote.id, ...payload });
+      } else {
+        await addNote({
+          bookId,
+          chapterIndex: anchor.section,
+          offsetStart: anchor.offsetStart,
+          offsetEnd: anchor.offsetEnd,
+          text: anchor.text.trim() || null,
+          ...payload,
+        });
+      }
+      closeComposer();
+      notifySuccess(translate("annot.noteSaved"));
+      await Promise.all([refresh(), onRefreshMarkers()]);
+    } catch (cause) {
+      fail(cause);
+    }
+  }
+
+  async function remove(entry: AnnotationEntry) {
+    await commitRemoval();
+    removing = entry;
+    removeTimer = setTimeout(() => void commitRemoval(), UNDO_MS);
+  }
+
+  function undoRemoval() {
+    clearTimeout(removeTimer);
+    removing = null;
+  }
+
+  async function commitRemoval() {
+    const entry = removing;
+    if (!entry) return;
+    clearTimeout(removeTimer);
+    try {
+      await deleteAnnotation(entry.type, entry.data.id);
+      entries = entries.filter((item) => item.data.id !== entry.data.id);
+      await onRefreshMarkers();
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      if (removing?.data.id === entry.data.id) removing = null;
     }
   }
 
@@ -412,17 +402,15 @@
       stopRecordTimer();
       recordTimer = setInterval(() => {
         recordSeconds += 1;
-        if (recordSeconds >= 300) {
-          void stopRecording();
-        }
+        if (recordSeconds >= 300) void stopRecording();
       }, 1000);
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      fail(cause);
     }
   }
 
   async function stopRecording() {
+    stopRecordTimer();
     try {
       await addVoiceNote({
         bookId,
@@ -431,15 +419,12 @@
         offsetEnd: anchor.offsetEnd,
         text: anchor.text.trim() || null,
       });
-      await refreshAll();
-      activeTab = "note";
+      await refresh();
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      fail(cause);
       // Si falló antes de detener el micrófono, no lo dejamos abierto.
       void cancelVoiceNoteRecording();
     } finally {
-      stopRecordTimer();
       recording = false;
     }
   }
@@ -451,543 +436,402 @@
   }
 
   function stopRecordTimer() {
-    if (recordTimer) {
-      clearInterval(recordTimer);
-      recordTimer = undefined;
-    }
+    clearInterval(recordTimer);
+    recordTimer = undefined;
   }
 
-  async function changeMarkerColor(marker: Annotation, color: string) {
+  async function exportMarkdown() {
     try {
-      await updateMarker(marker.id, color, marker.note);
-      await onRefreshMarkers();
+      const name =
+        bookTitle.replace(/[^\p{L}\p{N}]+/gu, "-").slice(0, 60) || "libro";
+      const destination = await save({
+        defaultPath: `${name}-notas.md`,
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (!destination) return;
+      const result = await exportNotes(bookId, "markdown", destination);
+      notifySuccess(
+        translate("library.notesExported", {
+          count: result.entries,
+          path: result.path,
+        }),
+      );
     } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
-    }
-  }
-
-  async function remove(kind: "marker" | "note" | "voice_note" | "extract" | "reaction", id: string) {
-    if (!window.confirm("¿Borrar esta anotación?")) return;
-    try {
-      await deleteAnnotation(kind, id);
-      if (kind === "marker" || kind === "extract" || kind === "reaction") {
-        await onRefreshMarkers();
-      }
-      await refreshAll();
-    } catch (cause) {
-      localError = errorMessage(cause);
-      onError(localError);
+      fail(cause);
     }
   }
 
   function formatDuration(milliseconds: number): string {
     const total = Math.max(0, Math.round(milliseconds / 1000));
-    const minutes = Math.floor(total / 60);
-    const seconds = total % 60;
-    return `${minutes}:${String(seconds).padStart(2, "0")}`;
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
   }
 
-  function formatDate(value: string): string {
-    return new Date(value).toLocaleDateString("es", {
-      day: "2-digit",
-      month: "short",
-    });
-  }
-
-  function excerpt(value: string, length = 160): string {
+  function excerpt(value: string, length = 260): string {
     const clean = value.replace(/\s+/g, " ").trim();
     return clean.length > length ? `${clean.slice(0, length)}…` : clean;
   }
 
-  function audioUrl(path: string | null): string | null {
-    return path ? convertFileSrc(path) : null;
+  function reaction(kind: string) {
+    return reactionOptions.find((item) => item.kind === kind);
   }
 
-  function fallbackDelta(note: Note): string {
+  function noteDelta(note: Note): string {
     return (
-      note.contentJson ??
-      JSON.stringify({ ops: [{ insert: `${note.body}\n` }] })
+      note.contentJson ?? JSON.stringify({ ops: [{ insert: `${note.body}\n` }] })
     );
   }
 
-  function reactionSummary(bucket: ReactionBucket | undefined): string {
-    if (!bucket) return "Sin reacciones";
-    return reactionKinds
-      .filter((item) => bucket[item.kind] > 0)
-      .map((item) => `${item.emoji} ${bucket[item.kind]}`)
-      .join(" · ");
+  function heatLabel(index: number, bucket: ReactionBucket | undefined): string {
+    const detail = bucket
+      ? reactionOptions
+          .filter((item) => bucket[item.kind] > 0)
+          .map((item) => `${item.emoji} ${bucket[item.kind]}`)
+          .join(" · ")
+      : translate("annot.reactionCount", { count: 0 });
+    return `${sectionTitle(index)}: ${detail}`;
   }
 </script>
 
+{#snippet chip(id: Filter, label: string)}
+  {#if id === "all" || counts[id] > 0 || filter === id}
+    <button
+      class="chip"
+      class:active={filter === id}
+      aria-pressed={filter === id}
+      onclick={() => {
+        filter = id;
+        if (id !== "all" && id !== "marker") colorFilter = null;
+      }}
+    >
+      {label} <span class="count">{counts[id]}</span>
+    </button>
+  {/if}
+{/snippet}
+
 {#if open}
-  <aside class="annotation-panel" aria-label="Anotaciones del libro">
+  <aside class="annotation-panel" aria-label={$t("annot.title")}>
     <header class="panel-head">
       <div class="panel-heading">
         <span class="panel-mark"><Icon name="bookmark" size={18} /></span>
         <div>
-          <h2>Marcadores y citas</h2>
-          <p>{bookTitle} · {format === "pdf" ? "PDF" : "EPUB"}</p>
+          <h2>{$t("annot.title")}</h2>
+          <p>{bookTitle}</p>
         </div>
       </div>
-      <button class="close" aria-label="Cerrar" onclick={onClose}>
-        <Icon name="close" size={17} />
-      </button>
+      <span class="head-actions">
+        <button
+          class="close"
+          aria-label={$t("annot.export")}
+          title={$t("annot.export")}
+          disabled={live.length === 0}
+          onclick={exportMarkdown}
+        >
+          <Icon name="download" size={17} />
+        </button>
+        <button class="close" aria-label={$t("common.close")} onclick={onClose}>
+          <Icon name="close" size={17} />
+        </button>
+      </span>
     </header>
 
-    <label class="panel-search">
-      <Icon name="search" size={15} />
-      <input
-        bind:value={filterQuery}
-        placeholder="Buscar en notas, citas o páginas…"
-        aria-label="Buscar anotaciones"
-      />
-      {#if filterQuery}
-        <button
-          class="search-clear"
-          aria-label="Limpiar búsqueda"
-          onclick={() => (filterQuery = "")}
-        >
-          <Icon name="close" size={13} />
-        </button>
-      {/if}
-    </label>
+    {#if entries.length > 0}
+      <label class="panel-search">
+        <Icon name="search" size={15} />
+        <input
+          bind:value={query}
+          placeholder={$t("annot.search")}
+          aria-label={$t("annot.search")}
+        />
+        {#if query}
+          <button
+            class="search-clear"
+            aria-label={$t("annot.clearSearch")}
+            onclick={() => (query = "")}
+          >
+            <Icon name="close" size={13} />
+          </button>
+        {/if}
+      </label>
 
-    <div class="tabs" aria-label="Tipos de anotación" role="tablist">
-      <button
-        class:active={activeTab === "marker"}
-        role="tab"
-        aria-selected={activeTab === "marker"}
-        onclick={() => (activeTab = "marker")}
-      >
-        Marcadores <span class="count">{annotations.length}</span>
-      </button>
-      <button
-        class:active={activeTab === "note"}
-        role="tab"
-        aria-selected={activeTab === "note"}
-        onclick={() => (activeTab = "note")}
-      >
-        Notas <span class="count">{noteCount}</span>
-      </button>
-      <button
-        class:active={activeTab === "extract"}
-        role="tab"
-        aria-selected={activeTab === "extract"}
-        onclick={() => (activeTab = "extract")}
-      >
-        Citas <span class="count">{extracts.length}</span>
-      </button>
-      <button
-        class:active={activeTab === "reaction"}
-        role="tab"
-        aria-selected={activeTab === "reaction"}
-        onclick={() => (activeTab = "reaction")}
-      >
-        Reacciones <span class="count">{reactions.length}</span>
-      </button>
-    </div>
+      <div class="chips" role="group" aria-label={$t("annot.title")}>
+        {@render chip("all", $t("annot.all"))}
+        {@render chip("marker", $t("annot.markers"))}
+        {@render chip("note", $t("annot.notes"))}
+        {@render chip("extract", $t("annot.quotes"))}
+        {@render chip("bookmark", $t("annot.bookmarks"))}
+        {@render chip("reaction", $t("annot.reactions"))}
+      </div>
+
+      <div class="refine">
+        {#if usedColors.length > 1 && (filter === "all" || filter === "marker")}
+          <div class="color-filter" role="group" aria-label={$t("reader.markerColors")}>
+            {#each usedColors as color (color.value)}
+              <button
+                class="dot"
+                class:selected={colorFilter === color.value}
+                aria-pressed={colorFilter === color.value}
+                aria-label={$t("annot.filterColor", { color: $t(color.name).toLowerCase() })}
+                title={$t("annot.filterColor", { color: $t(color.name).toLowerCase() })}
+                onclick={() =>
+                  (colorFilter = colorFilter === color.value ? null : color.value)}
+              >
+                <span style:background={color.value}></span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+        <select bind:value={sort} aria-label={$t("annot.sort")}>
+          <option value="position">{$t("annot.byPosition")}</option>
+          <option value="date">{$t("annot.byDate")}</option>
+        </select>
+      </div>
+    {/if}
 
     {#if localError}
       <p class="error" role="alert">{localError}</p>
     {/if}
-    {#if loading}
-      <p class="hint">Cargando…</p>
-    {/if}
 
-    {#if activeTab === "marker"}
-      <div class="tab-body">
-        {#if anchor.text.trim()}
-          <div class="selection-mark">
-            <span class="selection-mark-label">Pasaje seleccionado</span>
-            <blockquote>{excerpt(anchor.text, 220)}</blockquote>
-            <div
-              class="selection-mark-colors"
-              aria-label="Color del resaltado"
-              role="group"
-            >
-              {#each markerPalette as color (color)}
-                <button
-                  class="palette-swatch"
-                  class:selected={markColor === color}
-                  style:background={color}
-                  aria-label={`Usar color ${color}`}
-                  aria-pressed={markColor === color}
-                  onclick={() => (markColor = color)}
-                ></button>
-              {/each}
-            </div>
-            <div class="tab-actions">
-              <button
-                class="primary small"
-                onclick={() => onMarkSelection("highlight", markColor)}
-              >
-                Resaltar
-              </button>
-              <button
-                class="ghost small"
-                onclick={() => onMarkSelection("underline", markColor)}
-              >
-                Subrayar
-              </button>
-              {#if onListenSelection}
-                <button class="ghost small" onclick={onListenSelection}>
-                  <Icon name="headphones" size={14} />
-                  Escuchar
-                </button>
-              {/if}
-              {#if onCopyQuote}
-                <button class="ghost small" onclick={onCopyQuote}>Copiar cita</button>
-              {/if}
-              {#if onLookup}
-                <button class="ghost small" onclick={onLookup}>Consultar</button>
-              {/if}
-            </div>
-          </div>
-        {/if}
-        <div class="tab-actions">
-          <button class="primary small" onclick={openComposer}>Nueva nota</button>
-          <button class="ghost small" onclick={createExtract}>Extraer pasaje</button>
-        </div>
-        {#if filteredAnnotations.length === 0}
-          <p class="empty">
-            {filterQuery
-              ? "No hay marcadores que coincidan con la búsqueda."
-              : "Selecciona texto y usa un color para crear un marcador."}
-          </p>
-        {:else}
-          {#each filteredAnnotations as marker (marker.id)}
-            <article
-              class="entry marker-entry"
-              style:--mark-color={marker.color ?? markerPalette[0]}
-            >
-              <button
-                class="swatch"
-                style:background={marker.color ?? markerPalette[0]}
-                aria-label="Editar color del marcador"
-                onclick={() =>
-                  (expandedMarker = expandedMarker === marker.id ? null : marker.id)}
-              ></button>
-              <div class="entry-main">
-                {#if marker.text}
-                  <p class="quote">{excerpt(marker.text, 220)}</p>
-                {/if}
-                <span class="meta">
-                  {sectionTitle(marker.chapterIndex ?? 0)} · {formatDate(marker.createdAt)}
-                </span>
-                {#if marker.note}
-                  <p class="note-copy">{marker.note}</p>
-                {/if}
-                {#if expandedMarker === marker.id}
-                  <div class="palette" aria-label="Colores del marcador">
-                    {#each markerPalette as color (color)}
-                      <button
-                        class="palette-swatch"
-                        class:selected={(marker.color ?? "") === color}
-                        style:background={color}
-                        aria-label={`Cambiar a ${color}`}
-                        onclick={() => changeMarkerColor(marker, color)}
-                      ></button>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-              <div class="entry-actions">
-                <button
-                  class="ghost small"
-                  onclick={() => jump(marker.chapterIndex, marker.offsetStart)}
-                >
-                  Ir
-                </button>
-                <button class="danger small" onclick={() => remove("marker", marker.id)}>
-                  Borrar
-                </button>
-              </div>
-            </article>
-          {/each}
-        {/if}
-      </div>
-    {/if}
-
-    {#if activeTab === "note"}
-      <div class="tab-body">
-        <div class="tab-actions">
-          <button class="primary small" onclick={openComposer}>Nueva nota</button>
-          {#if recording}
-            <button class="danger small" onclick={stopRecording}>
-              Detener y guardar ({formatDuration(recordSeconds * 1000)})
-            </button>
-            <button class="ghost small" onclick={cancelRecording}>Cancelar</button>
-          {:else}
-            <button class="ghost small" onclick={startRecording}>🎙 Grabar voz</button>
-          {/if}
-        </div>
-        {#if recording}
-          <p class="recording" role="status">
-            Grabando para {sectionTitle(anchor.section)}…
-          </p>
-        {/if}
-
-        {#if filteredNotes.length === 0 && filteredVoiceNotes.length === 0}
-          <p class="empty">
-            {filterQuery
-              ? "No hay notas que coincidan con la búsqueda."
-              : "Todavía no hay notas en este libro."}
-          </p>
-        {:else}
-          {#each filteredNotes as note (note.id)}
-            <article class="entry">
-              <div class="entry-main">
-                {#if note.title}
-                  <p class="entry-title">{note.title}</p>
-                {/if}
-                <p class="quote">{excerpt(note.body, 220)}</p>
-                {#if note.text}
-                  <p class="note-copy">Sobre: {excerpt(note.text, 120)}</p>
-                {/if}
-                <span class="meta">
-                  {note.chapterIndex != null ? sectionTitle(note.chapterIndex) : "Libro"}
-                  · {formatDate(note.createdAt)}
-                </span>
-              </div>
-              <div class="entry-actions">
-                <button class="ghost small" onclick={() => openViewer(note)}>Ver</button>
-                <button class="ghost small" onclick={() => openEditor(note)}>Editar</button>
-                <button class="danger small" onclick={() => remove("note", note.id)}>Borrar</button>
-              </div>
-            </article>
-          {/each}
-
-          {#each filteredVoiceNotes as note (note.id)}
-            <article class="entry voice">
-              <div class="entry-main">
-                <p class="entry-title">
-                  {note.audiobookId ? "Marcador de voz" : "Nota de voz"} ·
-                  {formatDuration(note.durationMs)}
-                  {#if note.audiobookId}
-                    <span class="voice-position">
-                      {formatDuration(note.positionMs)}
-                    </span>
-                  {/if}
-                </p>
-                {#if note.text}
-                  <p class="quote">{excerpt(note.text, 180)}</p>
-                {/if}
-                {#if note.transcript}
-                  <p class="note-copy">
-                    Comentario: {excerpt(note.transcript, 160)}
-                  </p>
-                {/if}
-                <span class="meta">
-                  {sectionTitle(note.chapterIndex)} · {formatDate(note.createdAt)}
-                </span>
-                {#if audioUrl(note.audioPath)}
-                  <!-- El archivo vive en assets/notes_audio y se sirve por el protocolo asset. -->
-                  <audio controls preload="none" src={audioUrl(note.audioPath) ?? undefined}></audio>
-                {:else}
-                  <span class="error">No se encontró el archivo de audio.</span>
-                {/if}
-              </div>
-              <div class="entry-actions">
-                <button
-                  class="ghost small"
-                  onclick={() => jump(note.chapterIndex, note.offsetStart)}
-                >
-                  Ir
-                </button>
-                <button class="danger small" onclick={() => remove("voice_note", note.id)}>
-                  Borrar
-                </button>
-              </div>
-            </article>
-          {/each}
-        {/if}
-      </div>
-    {/if}
-
-    {#if activeTab === "extract"}
-      <div class="tab-body">
-        <label class="search">
-          <span>Buscar extractos</span>
-          <input
-            bind:value={extractQuery}
-            oninput={onExtractInput}
-            placeholder="Texto, nota o cita"
-          />
-        </label>
-        <div class="tab-actions">
-          <button class="primary small" onclick={createExtract}>Extraer pasaje actual</button>
-        </div>
-
-        {#if filteredExtracts.length === 0}
-          <p class="empty">No hay citas que coincidan.</p>
-        {:else}
-          {#each filteredExtracts as extract (extract.id)}
-            <article class="entry">
-              <div class="entry-main">
-                <p class="quote">{excerpt(extract.text, 260)}</p>
-                {#if extract.note}
-                  <p class="note-copy">{extract.note}</p>
-                {/if}
-                <span class="meta">
-                  {extract.citation ??
-                    `${bookTitle} · ${sectionTitle(extract.chapterIndex ?? 0)}`}
-                </span>
-              </div>
-              <div class="entry-actions">
-                <button
-                  class="ghost small"
-                  onclick={() => jump(extract.chapterIndex, extract.offsetStart)}
-                >
-                  Ir
-                </button>
-                <button class="danger small" onclick={() => remove("extract", extract.id)}>
-                  Borrar
-                </button>
-              </div>
-            </article>
-          {/each}
-        {/if}
-      </div>
-    {/if}
-
-    {#if activeTab === "reaction"}
-      <div class="tab-body">
-        <div class="reaction-buttons">
-          {#each reactionKinds as item (item.kind)}
-            <button
-              class="reaction"
-              title={item.label}
-              aria-label={`Reaccionar con ${item.label}`}
-              onclick={() => react(item.kind)}
-            >
-              <span>{item.emoji}</span>
-              <small>{item.label}</small>
-            </button>
-          {/each}
-        </div>
-
-        <section class="heatmap-card" aria-label="Mapa emocional del libro">
+    <div class="list">
+      {#if filter === "reaction" && buckets.length > 0}
+        <section class="heatmap-card" aria-label={$t("annot.emotionMap")}>
           <div class="heatmap-head">
-            <strong>Mapa emocional</strong>
-            <span class="hint">{reactions.length} reacción(es)</span>
+            <strong>{$t("annot.emotionMap")}</strong>
+            <span class="hint">{$t("annot.reactionCount", { count: counts.reaction })}</span>
           </div>
           <div class="heatmap">
             {#each heatmap as cell (cell.index)}
               <button
                 class="cell"
                 class:current={cell.index === currentSection}
-                style:--heat={cell.total / maxReaction}
-                title={`${sectionTitle(cell.index)}: ${reactionSummary(cell.bucket)}`}
-                aria-label={`${sectionTitle(cell.index)}: ${cell.total} reacciones`}
-                onclick={() => jump(cell.index, 0)}
+                style:--heat={(cell.bucket?.total ?? 0) / maxReaction}
+                title={heatLabel(cell.index, cell.bucket)}
+                aria-label={heatLabel(cell.index, cell.bucket)}
+                onclick={() => onJump(cell.index, 0)}
               ></button>
             {/each}
           </div>
-          <div class="legend">
-            {#each reactionKinds as item (item.kind)}
-              <span><span aria-hidden="true">{item.emoji}</span> {item.label}</span>
-            {/each}
-          </div>
         </section>
+      {/if}
 
-        {#if filteredReactions.length === 0}
-          <p class="empty">Reacciona a un pasaje para construir el mapa emocional.</p>
-        {:else}
-          {#each filteredReactions as reaction (reaction.id)}
-            <article class="entry">
-              <span class="reaction-mark" aria-hidden="true">
-                {reactionKinds.find((item) => item.kind === reaction.kind)?.emoji ?? "•"}
-              </span>
-              <div class="entry-main">
-                <p class="meta">
-                  {reactionKinds.find((item) => item.kind === reaction.kind)?.label}
-                  · {sectionTitle(reaction.chapterIndex)}
-                  · {formatDate(reaction.createdAt)}
-                </p>
-                {#if reaction.text}
-                  <p class="quote">{excerpt(reaction.text, 180)}</p>
+      {#if loading}
+        <p class="hint">{$t("common.loading")}</p>
+      {:else if live.length === 0}
+        <div class="empty">
+          <Icon name="bookmark" size={26} />
+          <strong>{$t("annot.empty")}</strong>
+          <p>{$t("annot.emptyHelp")}</p>
+        </div>
+      {:else if visible.length === 0}
+        <div class="empty">
+          <p>{$t("annot.noMatch")}</p>
+          <button class="ghost" onclick={resetFilters}>{$t("annot.resetFilters")}</button>
+        </div>
+      {/if}
+
+      {#each groups as group (group.key)}
+        {#if group.title}<h3>{group.title}</h3>{/if}
+        {#each group.items as entry (entry.data.id)}
+          {@const marked = entry.type === "marker" && entry.data.kind !== "bookmark"}
+          <article
+            class="entry"
+            class:marked
+            style:--mark-color={colorOf(entry) ?? "var(--accent)"}
+          >
+            <button class="entry-main" onclick={() => jump(entry)} title={$t("annot.goTo")}>
+              <span class="meta">
+                {#if entry.type === "reaction"}
+                  <span aria-hidden="true">{reaction(entry.data.kind)?.emoji}</span>
+                  {$t(reaction(entry.data.kind)?.label ?? "notes.typeReaction")}
+                {:else if entry.type === "voice_note"}
+                  <Icon name="mic" size={13} />
+                  {$t(entry.data.audiobookId ? "annot.voiceMark" : "annot.voiceNote")}
+                  · {formatDuration(entry.data.durationMs)}
+                {:else if entry.type === "note"}
+                  <Icon name="edit" size={13} /> {$t("notes.typeNote")}
+                {:else if entry.type === "extract"}
+                  <Icon name="book" size={13} /> {$t("notes.typeExtract")}
+                {:else if !marked}
+                  <Icon name="bookmark" size={13} /> {$t("notes.typeMarker")}
                 {/if}
+                <time>{formatDate(entry.data.createdAt, { day: "2-digit", month: "short" })}</time>
+                {#if sort === "date"}
+                  <span>· {sectionTitle(entry.data.chapterIndex ?? 0)}</span>
+                {/if}
+              </span>
+              {#if entry.type === "note"}
+                {#if entry.data.title}<strong>{entry.data.title}</strong>{/if}
+                <span class="body">{excerpt(entry.data.body)}</span>
+              {/if}
+              {#if entry.data.text}
+                <span class="quote">{excerpt(entry.data.text)}</span>
+              {/if}
+              {#if entry.type === "voice_note" && entry.data.transcript}
+                <span class="body">{excerpt(entry.data.transcript)}</span>
+              {/if}
+              {#if (entry.type === "marker" || entry.type === "extract") && entry.data.note && editingId !== entry.data.id}
+                <span class="body">{entry.data.note}</span>
+              {/if}
+            </button>
+
+            {#if entry.type === "voice_note"}
+              {#if entry.data.audioPath}
+                <!-- El archivo vive en assets/notes_audio y se sirve por el protocolo asset. -->
+                <audio controls preload="none" src={convertFileSrc(entry.data.audioPath)}></audio>
+              {:else}
+                <span class="error">{$t("annot.missingAudio")}</span>
+              {/if}
+            {/if}
+
+            {#if editingId === entry.data.id}
+              <div class="editor">
+                {#if marked}
+                  <div class="palette" role="group" aria-label={$t("reader.markerColors")}>
+                    {#each markerColors as color (color.value)}
+                      <button
+                        class="dot"
+                        class:selected={colorOf(entry) === color.value}
+                        aria-label={$t(color.name)}
+                        title={$t(color.name)}
+                        onclick={() => changeColor(entry, color.value)}
+                      >
+                        <span style:background={color.value}></span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                <textarea
+                  bind:value={editText}
+                  rows="3"
+                  placeholder={$t("annot.notePlaceholder")}
+                  aria-label={$t("annot.editNote")}
+                  onkeydown={(event) => {
+                    event.stopPropagation();
+                    if (event.key === "Escape") editingId = null;
+                    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                      void saveEdit(entry);
+                    }
+                  }}
+                ></textarea>
+                <div class="editor-actions">
+                  <button class="ghost" onclick={() => (editingId = null)}>
+                    {$t("common.cancel")}
+                  </button>
+                  <button class="primary" onclick={() => saveEdit(entry)}>
+                    {$t("common.save")}
+                  </button>
+                </div>
               </div>
+            {:else}
               <div class="entry-actions">
-                <button
-                  class="ghost small"
-                  onclick={() => jump(reaction.chapterIndex, reaction.offsetStart)}
-                >
-                  Ir
-                </button>
-                <button class="danger small" onclick={() => remove("reaction", reaction.id)}>
-                  Borrar
+                {#if entry.type === "marker" || entry.type === "extract" || entry.type === "note"}
+                  <button onclick={() => startEdit(entry)}>
+                    <Icon name="edit" size={14} />
+                    {entry.type !== "note" && !entry.data.note
+                      ? $t("annot.addNote")
+                      : $t("common.edit")}
+                  </button>
+                {/if}
+                <button class="delete" onclick={() => remove(entry)}>
+                  <Icon name="trash" size={14} />
+                  {$t("common.delete")}
                 </button>
               </div>
-            </article>
-          {/each}
-        {/if}
+            {/if}
+          </article>
+        {/each}
+      {/each}
+    </div>
+
+    {#if removing}
+      <div class="undo" role="status">
+        <span>{$t("annot.deleted")}</span>
+        <button onclick={undoRemoval}>{$t("common.undo")}</button>
       </div>
     {/if}
 
     <footer class="panel-cta">
-      <button class="primary" onclick={onAddMarker}>
-        <Icon name="bookmark" size={16} />
-        Añadir marcador en la página actual
-      </button>
+      {#if recording}
+        <p class="recording" role="status">
+          {$t("annot.recordingFor", { section: sectionTitle(anchor.section) })}
+        </p>
+        <button class="ghost" onclick={cancelRecording}>{$t("common.cancel")}</button>
+        <button class="primary" onclick={stopRecording}>
+          {$t("annot.stopRecording", { time: formatDuration(recordSeconds * 1000) })}
+        </button>
+      {:else}
+        <button
+          class="primary"
+          onclick={() => {
+            editingNote = null;
+            composerOpen = true;
+          }}
+        >
+          <Icon name="edit" size={16} /> {$t("annot.newNote")}
+        </button>
+        <button
+          class="ghost"
+          onclick={startRecording}
+          aria-label={$t("annot.recordVoice")}
+          title={$t("annot.recordVoice")}
+        >
+          <Icon name="mic" size={17} />
+        </button>
+        <button
+          class="ghost"
+          onclick={onAddMarker}
+          aria-label={$t("annot.addBookmark")}
+          title={$t("annot.addBookmark")}
+        >
+          <Icon name="bookmark" size={17} />
+        </button>
+      {/if}
     </footer>
   </aside>
 {/if}
 
-{#if composerOpen || editingNote || viewingNote}
-  <div class="modal-backdrop" role="presentation" onclick={closeModal}>
+{#if composerOpen || editingNote}
+  <div class="modal-backdrop" role="presentation" onclick={closeComposer}>
     <div
       class="modal"
       role="dialog"
       aria-modal="true"
       tabindex="-1"
-      aria-label={viewingNote ? "Ver nota" : editingNote ? "Editar nota" : "Nueva nota"}
+      aria-label={editingNote ? $t("annot.editNote") : $t("annot.newNote")}
       onclick={(event) => event.stopPropagation()}
       onkeydown={(event) => {
         event.stopPropagation();
-        if (event.key === "Escape") closeModal();
+        if (event.key === "Escape") closeComposer();
       }}
     >
       <header class="note-head">
         <div class="panel-heading">
           <span class="panel-mark"><Icon name="edit" size={18} /></span>
           <div>
-            <h2>{viewingNote ? "Nota marginal" : editingNote ? "Editar nota" : "Nota marginal"}</h2>
-            <p>Sincronizada con el diario y las exportaciones</p>
+            <h2>{editingNote ? $t("annot.editNote") : $t("annot.newNote")}</h2>
+            <p>{sectionTitle(editingNote?.chapterIndex ?? anchor.section)}</p>
           </div>
         </div>
-        <button class="close" aria-label="Cerrar" onclick={closeModal}>
+        <button class="close" aria-label={$t("common.close")} onclick={closeComposer}>
           <Icon name="close" size={17} />
         </button>
       </header>
       {#if localError}
         <p class="error" role="alert">{localError}</p>
       {/if}
-      {#if anchor.text && !viewingNote && !editingNote}
+      {#if editingNote ? editingNote.text : anchor.text}
         <div class="quote-card">
-          <span class="quote-label">Texto seleccionado</span>
-          <blockquote>{excerpt(anchor.text, 240)}</blockquote>
+          <span class="quote-label">{$t("annot.selectedText")}</span>
+          <blockquote>{excerpt((editingNote ? editingNote.text : anchor.text) ?? "")}</blockquote>
         </div>
       {/if}
-      {#if viewingNote}
-        {#key viewingNote.id}
-          <RichNoteEditor initialJson={fallbackDelta(viewingNote)} readOnly />
-        {/key}
-      {:else if editingNote}
-        {#key editingNote.id}
-          <RichNoteEditor
-            initialJson={fallbackDelta(editingNote)}
-            initialTitle={editingNote.title}
-            onSave={saveEditedNote}
-            onCancel={closeModal}
-          />
-        {/key}
-      {:else}
-        {#key "new-note"}
-          <RichNoteEditor onSave={saveNewNote} onCancel={closeModal} />
-        {/key}
-      {/if}
+      {#key editingNote?.id ?? "new-note"}
+        <RichNoteEditor
+          initialJson={editingNote ? noteDelta(editingNote) : null}
+          initialTitle={editingNote?.title ?? null}
+          onSave={saveNote}
+          onCancel={closeComposer}
+        />
+      {/key}
     </div>
   </div>
 {/if}
@@ -998,388 +842,526 @@
     z-index: 70;
     top: 4.75rem;
     right: 1rem;
-    width: min(28rem, calc(100vw - 2rem));
-    max-height: min(82vh, 50rem);
+    bottom: 1rem;
     display: flex;
     flex-direction: column;
+    width: min(27rem, calc(100vw - 2rem));
     overflow: hidden;
-    border-radius: 18px;
     border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--surface) 96%, transparent);
+    border-radius: 22px;
+    background: var(--surface);
     box-shadow: var(--shadow-lg);
-    backdrop-filter: blur(18px) saturate(1.08);
   }
 
-  .annotation-panel header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.9rem 1rem 0.6rem;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-  }
-
-  .annotation-panel h2 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 1.05rem;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-  }
-
-  .hint,
-  .empty {
-    margin: 0.15rem 0;
-    color: var(--muted);
-    font-size: 0.8rem;
-  }
-
-  .tabs {
-    display: flex;
-    flex-wrap: nowrap;
-    gap: 0.3rem;
-    margin: 0;
-    padding: 0.65rem 0.75rem 0.55rem;
-    overflow-x: auto;
-    scrollbar-width: thin;
-  }
-
-  .tabs button {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.38rem 0.55rem;
-    font-size: 0.74rem;
-    border-radius: 999px;
+  button {
     border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--muted);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.78rem;
     cursor: pointer;
   }
 
-  .tabs button.active {
-    color: var(--accent-contrast);
-    border-color: var(--accent);
-    background: var(--accent);
-    font-weight: 600;
+  button:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
-  .tabs button.active .count {
-    background: color-mix(in srgb, #fff 18%, transparent);
-    color: inherit;
-  }
-
-  .count {
-    padding: 0 0.3rem;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 8%, transparent);
-    font-size: 0.68rem;
-  }
-
-  .tab-body {
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-    padding: 0 0.75rem 0.85rem;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  .tab-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-
-  .selection-mark {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-    padding: 0.55rem 0.65rem;
-    border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
-    border-left: 3px solid var(--accent);
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 5%, var(--surface));
-  }
-
-  .selection-mark-label {
-    color: var(--accent);
-    font-size: 0.58rem;
-    font-weight: 700;
-    letter-spacing: 0.07em;
-    text-transform: uppercase;
-  }
-
-  .selection-mark blockquote {
-    margin: 0;
-    color: var(--text);
-    font-family: var(--font-reading);
-    font-size: 0.8rem;
-    font-style: italic;
-    line-height: 1.5;
-  }
-
-  .selection-mark-colors {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-
-  .selection-mark-colors .palette-swatch {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  .entry {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.55rem;
-    padding: 0.6rem 0.65rem;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--surface-2);
-    transition:
-      border-color 150ms ease,
-      background 150ms ease;
-  }
-
-  .entry:hover {
-    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
-    background: color-mix(in srgb, var(--accent) 4%, var(--surface-2));
-  }
-
-  .marker-entry {
-    box-shadow: inset 3px 0 0 var(--mark-color, var(--accent));
-    padding-left: 0.8rem;
-  }
-
-  .marker-entry .swatch {
-    align-self: stretch;
-    width: 0.35rem;
-    height: auto;
-    min-height: 2.2rem;
-    border-radius: 999px;
-    border: 0;
-  }
-
-  .entry-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-  }
-
-  .entry-title {
-    margin: 0;
-    font-size: 0.84rem;
-    font-weight: 600;
-  }
-
-  .voice-position {
-    display: inline-block;
-    margin-left: 4px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 0.64rem;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .quote,
-  .note-copy {
-    margin: 0;
-    font-size: 0.8rem;
-    line-height: 1.4;
-  }
-
-  .quote {
-    color: var(--text);
-  }
-
-  .note-copy {
-    color: var(--muted);
-    font-style: italic;
-  }
-
-  .meta {
-    color: var(--muted);
-    font-size: 0.72rem;
-  }
-
-  .entry-actions {
-    display: flex;
-    flex: none;
-    flex-direction: column;
-    gap: 0.25rem;
-  }
-
-  .entry-actions button {
-    min-width: 3.2rem;
-  }
-
-  .swatch,
-  .palette-swatch {
-    width: 1.1rem;
-    height: 1.1rem;
-    min-height: 0;
-    flex: none;
-    padding: 0;
-    border-radius: 50%;
-    border: 1px solid color-mix(in srgb, #000 25%, transparent);
-    cursor: pointer;
-  }
-
-  .palette {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem;
-    margin-top: 0.25rem;
-  }
-
-  .palette-swatch {
-    width: 1rem;
-    height: 1rem;
-  }
-
-  .palette-swatch.selected {
+  button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
 
-  .search {
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-    font-size: 0.76rem;
+  .primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-weight: 600;
+  }
+
+  .ghost {
+    background: var(--surface-2);
     color: var(--muted);
   }
 
-  .search input {
-    font: inherit;
-    font-size: 0.82rem;
-    padding: 0.4rem 0.5rem;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+  .panel-head,
+  .note-head {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px 10px;
+  }
+
+  .panel-heading {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .panel-heading > div {
+    min-width: 0;
+  }
+
+  .panel-mark {
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border: 1px solid var(--accent-line);
+    border-radius: 12px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.05rem;
+    font-weight: 600;
+  }
+
+  .panel-heading p {
+    margin: 2px 0 0;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 0.7rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .head-actions {
+    display: flex;
+    gap: 2px;
+  }
+
+  .close {
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted);
+  }
+
+  .close:hover:not(:disabled) {
+    background: var(--surface-2);
     color: var(--text);
   }
 
-  .reaction-buttons {
+  .panel-search {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 6px;
+    margin: 0 14px 8px;
+    padding: 3px 4px 3px 10px;
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    background: var(--surface-2);
+    color: var(--muted);
   }
 
-  .reaction {
+  .panel-search:focus-within {
+    border-color: var(--accent-line);
+    background: var(--surface);
+  }
+
+  .panel-search input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+    flex: 1;
+    min-width: 0;
+    min-height: 32px;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.8rem;
+  }
+
+  .search-clear {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: var(--surface-3);
+    color: var(--muted);
+  }
+
+  .chips {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 5px;
+    padding: 0 14px 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .chip {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 5px;
+    min-height: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+
+  .chip.active {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+
+  .count {
+    opacity: 0.75;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .refine {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 14px 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  }
+
+  .refine select {
+    min-height: 30px;
+    margin-left: auto;
+    padding: 0 6px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.72rem;
+  }
+
+  .color-filter,
+  .palette {
+    display: flex;
+    flex-wrap: wrap;
+    margin-left: -6px;
+  }
+
+  .dot {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+  }
+
+  .dot span {
+    width: 18px;
+    height: 18px;
+    border: 1px solid color-mix(in srgb, #000 22%, transparent);
+    border-radius: 50%;
+  }
+
+  .dot.selected span {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .list {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    padding: 10px 14px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .list > * {
+    flex: 0 0 auto;
+  }
+
+  h3 {
+    margin: 8px 2px 0;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 0.72rem;
+    font-weight: 650;
+  }
+
+  .entry {
+    padding: 10px 12px 6px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+  }
+
+  .entry.marked {
+    box-shadow: inset 4px 0 0 var(--mark-color);
+    padding-left: 16px;
+  }
+
+  .entry:hover {
+    border-color: var(--accent-line);
+  }
+
+  .entry-main {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font-weight: 400;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+    font-size: 0.68rem;
+  }
+
+  .quote {
+    font-family: var(--font-reading);
+    font-size: 0.88rem;
+    font-style: italic;
+    line-height: 1.5;
+  }
+
+  .body {
+    font-size: 0.8rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .entry-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 2px;
+    margin-top: 2px;
+  }
+
+  .entry-actions button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 34px;
+    padding: 0 9px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.72rem;
+  }
+
+  .entry-actions button:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+
+  .entry-actions .delete:hover {
+    color: var(--warn);
+  }
+
+  .entry .error {
+    margin: 4px 0 0;
+  }
+
+  .editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0 6px;
+  }
+
+  .editor textarea {
+    width: 100%;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    resize: vertical;
+  }
+
+  .editor-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .editor-actions button {
+    min-height: 36px;
+    padding: 0 14px;
+  }
+
+  .undo {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 14px 10px;
+    padding: 4px 4px 4px 14px;
+    border-radius: 12px;
+    background: var(--text);
+    color: var(--surface);
+    font-size: 0.78rem;
+  }
+
+  .undo button {
+    min-height: 36px;
+    padding: 0 12px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-weight: 700;
+    text-decoration: underline;
+  }
+
+  .hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.74rem;
+  }
+
+  .empty {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 0.1rem;
-    min-width: 3.8rem;
-    padding: 0.4rem 0.35rem;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
-  }
-
-  .reaction span {
-    font-size: 1.1rem;
-  }
-
-  .reaction small {
-    font-size: 0.62rem;
+    gap: 6px;
+    margin: auto;
+    padding: 24px 18px;
     color: var(--muted);
+    font-size: 0.8rem;
+    text-align: center;
+  }
+
+  .empty strong {
+    color: var(--text);
+    font-size: 0.92rem;
+  }
+
+  .empty p {
+    max-width: 18rem;
+    margin: 0;
+    line-height: 1.5;
+  }
+
+  .empty button {
+    min-height: 36px;
+    padding: 0 14px;
   }
 
   .heatmap-card {
-    padding: 0.6rem;
+    padding: 10px 12px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 14px;
     background: var(--surface-2);
   }
 
   .heatmap-head {
     display: flex;
-    justify-content: space-between;
     align-items: baseline;
-    gap: 0.5rem;
-    margin-bottom: 0.4rem;
+    justify-content: space-between;
+    margin-bottom: 8px;
     font-size: 0.8rem;
   }
 
   .heatmap {
     display: flex;
-    align-items: stretch;
     gap: 2px;
-    min-height: 2rem;
     overflow-x: auto;
-    padding-bottom: 0.2rem;
   }
 
   .cell {
-    position: relative;
-    min-width: 0.45rem;
-    height: 1.8rem;
-    flex: 1 0 0.45rem;
+    flex: 1 0 8px;
+    min-width: 8px;
+    height: 30px;
+    min-height: 0;
     padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    background: var(--surface);
-    overflow: hidden;
-    cursor: pointer;
-  }
-
-  .cell::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: var(--accent);
-    opacity: calc(0.08 + var(--heat) * 0.7);
+    border-radius: 4px;
+    background: color-mix(
+      in srgb,
+      var(--accent) calc(8% + var(--heat) * 80%),
+      var(--surface)
+    );
   }
 
   .cell.current {
-    outline: 2px solid color-mix(in srgb, var(--accent) 70%, var(--border));
-    outline-offset: 1px;
-  }
-
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem 0.6rem;
-    margin-top: 0.45rem;
-    color: var(--muted);
-    font-size: 0.68rem;
-  }
-
-  .reaction-mark {
-    font-size: 1.05rem;
-    line-height: 1.4;
-  }
-
-  .recording {
-    margin: 0;
-    padding: 0.4rem 0.55rem;
-    border-radius: 8px;
-    border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--border));
-    background: color-mix(in srgb, var(--warn) 10%, transparent);
-    font-size: 0.78rem;
+    border: 2px solid var(--text);
   }
 
   .error {
-    margin: 0;
+    margin: 0 14px 8px;
     color: var(--warn);
     font-size: 0.78rem;
   }
 
   audio {
     width: 100%;
-    height: 2rem;
-    margin-top: 0.25rem;
+    height: 2.2rem;
+    margin-top: 6px;
+  }
+
+  .panel-cta {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px calc(10px + var(--safe-bottom));
+    border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
+  }
+
+  .panel-cta button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-width: 46px;
+    min-height: 44px;
+    border-radius: 12px;
+  }
+
+  .panel-cta .primary {
+    flex: 1;
+  }
+
+  .recording {
+    flex: 1 0 100%;
+    margin: 0;
+    color: var(--warn);
+    font-size: 0.78rem;
   }
 
   .modal-backdrop {
@@ -1394,397 +1376,83 @@
   }
 
   .modal {
-    width: min(44rem, 100%);
-    max-height: 88vh;
-    overflow-y: auto;
-    padding: 1rem;
-    border-radius: 16px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    box-shadow: 0 24px 60px color-mix(in srgb, #000 35%, transparent);
-  }
-
-  .modal header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.75rem;
-    margin-bottom: 0.6rem;
-  }
-
-  .modal h2 {
-    margin: 0;
-    font-size: 1rem;
-  }
-
-  .modal blockquote {
-    margin: 0 0 0.6rem;
-    padding: 0.5rem 0.65rem;
-    border-left: 3px solid var(--accent);
-    background: var(--surface-2);
-    border-radius: 0 8px 8px 0;
-    font-size: 0.82rem;
-    color: var(--muted);
-  }
-
-  button {
-    font: inherit;
-    font-size: 0.78rem;
-    padding: 0.4rem 0.6rem;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    cursor: pointer;
-  }
-
-  button:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-contrast);
-    font-weight: 600;
-  }
-
-  .ghost {
-    background: var(--surface-2);
-    color: var(--muted);
-  }
-
-  .danger {
-    border-color: color-mix(in srgb, var(--warn) 60%, var(--border));
-    color: var(--warn);
-  }
-
-  .small {
-    padding: 0.26rem 0.45rem;
-    font-size: 0.72rem;
-  }
-
-  @media (max-width: 720px) {
-    .annotation-panel {
-      top: auto;
-      right: 0.75rem;
-      bottom: 0.75rem;
-      left: 0.75rem;
-      width: auto;
-      max-height: 62vh;
-    }
-  }
-
-  /* Lenguaje visual de las ventanas modales de Lumina: cabecera con icono,
-     búsqueda omnipresente, tarjetas cálidas y CTA fija. */
-  .annotation-panel {
-    width: min(30rem, calc(100vw - 2rem));
-    max-height: min(86vh, 52rem);
-    border-color: color-mix(in srgb, var(--border-warm) 45%, var(--border));
-    border-radius: 22px;
-    background: var(--surface);
-  }
-
-  .panel-head {
-    flex: 0 0 auto;
-    padding: 14px 16px 10px;
-    align-items: center;
-  }
-
-  .panel-heading {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .panel-mark {
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    width: 38px;
-    height: 38px;
-    border: 1px solid var(--accent-line);
-    border-radius: 12px;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .annotation-panel h2 {
-    font-size: 1.04rem;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-  }
-
-  .panel-heading p {
-    margin: 2px 0 0;
-    overflow: hidden;
-    color: var(--muted);
-    font-size: 0.64rem;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .close {
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--muted);
-  }
-
-  .close:hover {
-    background: var(--surface-2);
-    color: var(--text);
-  }
-
-  .panel-search {
-    display: flex;
-    flex: 0 0 auto;
-    align-items: center;
-    gap: 6px;
-    margin: 0 14px 8px;
-    padding: 4px 4px 4px 10px;
-    border: 1px solid var(--border);
-    border-radius: 13px;
-    background: var(--surface-2);
-    color: var(--muted);
-  }
-
-  .panel-search:focus-within {
-    border-color: var(--accent-line);
-    background: var(--surface);
-  }
-
-  .panel-search input {
-    flex: 1;
-    min-width: 0;
-    min-height: 30px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 0.76rem;
-  }
-
-  .panel-search input:focus {
-    outline: 0;
-  }
-
-  .search-clear {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: var(--surface-3);
-    color: var(--muted);
-  }
-
-  .tabs {
-    flex: 0 0 auto;
-    padding: 0 14px 8px;
-    gap: 5px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
-  }
-
-  .tabs button {
-    min-height: 31px;
-    padding: 0.28rem 0.62rem;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    font-size: 0.66rem;
-    font-weight: 600;
-  }
-
-  .tabs button.active {
-    border-color: var(--accent);
-    background: var(--accent);
-  }
-
-  .tab-body {
-    flex: 1 1 auto;
-    min-height: 0;
-    gap: 7px;
-    padding: 10px 14px;
-  }
-
-  .entry {
-    gap: 8px;
-    padding: 10px 11px;
-    border-radius: 14px;
-    background: var(--surface);
-    box-shadow: var(--shadow-xs);
-  }
-
-  .entry:hover {
-    border-color: var(--accent-line);
-  }
-
-  .marker-entry {
-    box-shadow:
-      inset 3px 0 0 var(--mark-color, var(--accent)),
-      var(--shadow-xs);
-  }
-
-  .quote {
-    font-family: var(--font-reading);
-    font-size: 0.84rem;
-    font-style: italic;
-    line-height: 1.55;
-  }
-
-  .meta {
-    font-size: 0.63rem;
-  }
-
-  .entry-actions {
-    flex-direction: row;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
-  .entry-actions button {
-    min-width: 0;
-  }
-
-  .panel-cta {
-    flex: 0 0 auto;
-    padding: 10px 14px calc(10px + var(--safe-bottom));
-    border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-    background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
-  }
-
-  .panel-cta .primary {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 7px;
-    width: 100%;
-    min-height: 40px;
-    border-radius: 12px;
-    font-size: 0.78rem;
-    font-weight: 650;
-  }
-
-  @media (max-width: 720px) {
-    .annotation-panel {
-      top: auto;
-      right: 0;
-      bottom: 0;
-      left: 0;
-      width: 100%;
-      height: 90vh;
-      max-height: 90vh;
-      border-radius: 22px 22px 0 0;
-    }
-
-    .annotation-panel::before {
-      content: "";
-      position: absolute;
-      top: 7px;
-      left: 50%;
-      z-index: 2;
-      width: 38px;
-      height: 4px;
-      border-radius: 999px;
-      background: var(--border-strong);
-      transform: translateX(-50%);
-    }
-
-    .panel-head {
-      padding-top: 20px;
-    }
-
-    .tabs {
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
-
-    .tabs::-webkit-scrollbar {
-      display: none;
-    }
-  }
-
-  .modal {
     width: min(34rem, 100%);
     max-height: 90vh;
-    padding: 0;
     overflow: auto;
-    border-color: color-mix(in srgb, var(--border-warm) 45%, var(--border));
+    border: 1px solid var(--border);
     border-radius: 22px;
     background: var(--surface);
+    box-shadow: var(--shadow-lg);
   }
 
   .note-head {
     position: sticky;
     top: 0;
     z-index: 2;
-    margin: 0;
-    padding: 14px 16px 11px;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
     background: var(--surface);
-  }
-
-  .note-head h2 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 1.05rem;
-    font-weight: 600;
-  }
-
-  .note-head p {
-    margin: 2px 0 0;
-    color: var(--muted);
-    font-size: 0.64rem;
   }
 
   .quote-card {
     margin: 12px 16px 4px;
     padding: 10px 12px;
-    border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
-    border-left: 3px solid var(--accent);
     border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+    background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   }
 
   .quote-label {
     display: block;
     margin-bottom: 4px;
     color: var(--accent);
-    font-size: 0.58rem;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 0.68rem;
+    font-weight: 650;
   }
 
   .quote-card blockquote {
     margin: 0;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
     font-family: var(--font-reading);
-    font-size: 0.86rem;
+    font-size: 0.88rem;
     font-style: italic;
-    line-height: 1.55;
+    line-height: 1.5;
   }
 
   .modal :global(.rich-note) {
     padding: 10px 16px 16px;
   }
 
-  @media (max-width: 720px) {
+  @media (max-width: 900px) {
+    .annotation-panel {
+      top: auto;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      height: min(86dvh, 52rem);
+      border-width: 1px 0 0;
+      border-radius: 22px 22px 0 0;
+    }
+
+    .close {
+      width: 44px;
+      height: 44px;
+    }
+
+    .chip {
+      min-height: 38px;
+      font-size: 0.78rem;
+    }
+
+    .dot {
+      width: 40px;
+      height: 40px;
+    }
+
+    .entry-actions button,
+    .editor-actions button,
+    .undo button {
+      min-height: 44px;
+    }
+
     .modal-backdrop {
       align-items: flex-end;
       padding: 0;
@@ -1792,23 +1460,14 @@
 
     .modal {
       width: 100%;
-      max-height: 92vh;
+      max-height: 92dvh;
+      border-width: 1px 0 0;
       border-radius: 22px 22px 0 0;
-      border-bottom: 0;
+      padding-bottom: var(--safe-bottom);
     }
+  }
 
-    .modal::before {
-      content: "";
-      display: block;
-      width: 38px;
-      height: 4px;
-      margin: 7px auto 0;
-      border-radius: 999px;
-      background: var(--border-strong);
-    }
-
-    .note-head {
-      padding-top: 12px;
-    }
+  .chips::-webkit-scrollbar {
+    display: none;
   }
 </style>

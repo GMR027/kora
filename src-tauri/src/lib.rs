@@ -4,6 +4,7 @@ pub mod annotations;
 pub mod audiobooks;
 pub mod classify;
 pub mod commands;
+pub mod covers;
 pub mod error;
 pub mod features;
 pub mod html;
@@ -143,6 +144,8 @@ pub fn run() {
             commands::library::library_empty_trash,
             commands::library::library_ensure_cover,
             commands::library::library_replace_cover,
+            commands::library::library_cover_candidates,
+            commands::library::library_set_cover,
             commands::library::library_assign_category,
             commands::library::library_unassign_category,
             commands::library::library_update,
@@ -276,6 +279,7 @@ pub fn run() {
             commands::audiobooks::set_audiobook_sleep_timer,
             commands::audiobooks::audiobook_chapters,
             commands::audiobooks::audiobook_characters,
+            commands::audiobooks::audiobook_outline,
             commands::audiobooks::audiobook_karaoke,
             commands::audiobook_voice::audiobook_voice_markers,
             commands::audiobook_voice::save_voice_marker_phrase,

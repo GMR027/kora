@@ -1120,8 +1120,12 @@ pub(crate) fn apply_pdf_metadata(
 }
 
 pub(crate) fn render_cover(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+    render_page_cover(path, 0)
+}
+
+pub(crate) fn render_page_cover(path: &Path, page: usize) -> Option<(Vec<u8>, &'static str)> {
     let parser = PdfParser::new();
-    let rendered = parser.render_page(path, 0, PDF_COVER_DPI).ok()?;
+    let rendered = parser.render_page(path, page, PDF_COVER_DPI).ok()?;
     Some((rendered.png, "png"))
 }
 

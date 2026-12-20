@@ -46,6 +46,7 @@
     version,
     immersive = false,
     reading = false,
+    bookOpen = false,
     account = null,
     children,
   }: {
@@ -54,6 +55,7 @@
     version: string;
     immersive?: boolean;
     reading?: boolean;
+    bookOpen?: boolean;
     account?: { displayName: string; username: string; avatarPath?: string | null } | null;
     children: Snippet;
   } = $props();
@@ -268,6 +270,7 @@
   class="app-shell"
   class:immersive
   class:reading
+  class:book-open={bookOpen}
   class:stack={isStack(tab)}
   class:has-mobile-player={playerVisible}
 >
@@ -2120,5 +2123,48 @@
     .mini-progress i {
       transition: none;
     }
+  }
+
+  /* Con un libro abierto el lector ya trae su cabecera y su botón de volver. */
+  @media (max-width: 900px) {
+    .app-shell.book-open .topbar,
+    .app-shell.book-open .topbar-brand,
+    .app-shell.book-open .bottom-nav {
+      display: none !important;
+    }
+
+    .app-shell.book-open.reading .content {
+      padding-top: 0;
+      padding-bottom: 0;
+    }
+
+    .app-shell.book-open.reading.has-mobile-player .content {
+      padding-bottom: calc(76px + var(--safe-bottom));
+    }
+
+    .app-shell.book-open .mobile-player {
+      bottom: calc(8px + var(--safe-bottom));
+    }
+
+    .app-shell.book-open.reading main {
+      padding-top: var(--safe-top);
+    }
+  }
+
+  /* Va al final para ganar a los rellenos móviles del modo lectura. */
+  .app-shell.immersive .mobile-player {
+    display: none;
+  }
+
+  .app-shell.immersive.reading,
+  .app-shell.immersive.reading .content,
+  .app-shell.immersive.reading.has-mobile-player .content {
+    height: 100dvh;
+    padding: 0;
+  }
+
+  .app-shell.immersive.reading main {
+    height: 100%;
+    padding: var(--safe-top) 0 0;
   }
 </style>

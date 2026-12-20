@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import CoverPickerModal from "../lib/components/CoverPickerModal.svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -31,7 +32,6 @@
     libraryImport,
     libraryList,
     libraryPurgeBook,
-    libraryReplaceCover,
     libraryRestore,
     librarySetFavorite,
     libraryTrash,
@@ -107,6 +107,7 @@
   let filter = $state<string>("all");
   let sort = $state<"recent" | "lastRead" | "title" | "progress">("recent");
   let view = $state<"grid" | "list">("grid");
+  let coverBook = $state<BookSummary | null>(null);
   let brokenCovers = $state<Record<string, boolean>>({});
   let menuBookId = $state<string | null>(null);
   let selectedBookId = $state<string | null>(null);
@@ -815,34 +816,9 @@
     }
   }
 
-  async function chooseCover(book: BookSummary | null) {
-    if (!book) return;
-
-    try {
-      const selected = await open({
-        multiple: false,
-        filters: [
-          { name: "Imagen", extensions: ["jpg", "jpeg", "png", "webp"] },
-        ],
-      });
-      if (typeof selected !== "string") return;
-
-      busy = book.id;
-      let staged = selected;
-      try {
-        staged = stageImportSource(selected);
-        const updated = await libraryReplaceCover(book.id, staged);
-        books = books.map((item) => (item.id === updated.id ? updated : item));
-        brokenCovers = { ...brokenCovers, [book.id]: false };
-        notifySuccess(translate("library.cover"), book.title);
-      } finally {
-        if (staged !== selected) discardImportSource(staged);
-      }
-    } catch (cause) {
-      notifyError(cause);
-    } finally {
-      busy = null;
-    }
+  function coverSaved(updated: BookSummary) {
+    books = books.map((item) => (item.id === updated.id ? updated : item));
+    brokenCovers = { ...brokenCovers, [updated.id]: false };
   }
 
   async function runSearch() {
@@ -1655,8 +1631,8 @@
             <Icon name="sparkles" size={17} />
             {$t("classification.detect")}
           </Button>
-          <Button variant="ghost" onclick={() => chooseCover(detailsBook)}>
-            <Icon name="folder" size={17} />
+          <Button variant="ghost" onclick={() => (coverBook = detailsBook)}>
+            <Icon name="book" size={17} />
             {$t("library.cover")}
           </Button>
           <div class="details-actions">
@@ -1828,10 +1804,10 @@
           onclick={() => {
             const target = menuBook;
             closeMenu();
-            void chooseCover(target);
+            coverBook = target;
           }}
         >
-          <Icon name="folder" size={17} /> {$t("library.cover")}
+          <Icon name="book" size={17} /> {$t("library.cover")}
         </button>
         <label class="menu-field">
           <span>{$t("library.addCategory")}</span>
@@ -1996,6 +1972,14 @@
   />
 </section>
 
+
+{#if coverBook}
+  <CoverPickerModal
+    book={coverBook}
+    onClose={() => (coverBook = null)}
+    onSaved={coverSaved}
+  />
+{/if}
 
 <style>
   .library {

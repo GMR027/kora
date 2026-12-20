@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { readerBookOpen, readerFocusMode } from "./lib/readerOverlay";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
@@ -218,6 +219,8 @@
     onNavigate={navigate}
     version={info?.version ?? "0.1.0"}
     reading={tab === "reader"}
+    bookOpen={tab === "reader" && $readerBookOpen}
+    immersive={tab === "reader" && $readerFocusMode}
     {account}
   >
     {#key tab}
@@ -247,6 +250,7 @@
               autoListen={readerAutoListen}
               onExit={() => navigate("library")}
               onSettings={() => navigate("settings")}
+              onCreateAudiobook={openAudiobookGenerator}
             />
           {/await}
         {:else if tab === "audiobooks"}

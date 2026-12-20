@@ -17,6 +17,7 @@ use crate::tts::{ExpressiveSettings, SynthesisRequest, build_from_text};
 
 use super::audio;
 use super::cast::{CastInput, CastMember, CastResolver, CastVoice};
+use super::checkpoint::{self, ChapterCheckpoint};
 use super::jobs::GenerationControl;
 use super::karaoke::KaraokeLine;
 use super::m4b::{self, MuxChapter};
@@ -99,6 +100,7 @@ pub async fn synthesize_sections(
     });
 
     let narration = narration.clamped();
+    let cast_key = cast.clone().normalized();
     let mut cast_resolver = CastResolver::single(CastVoice {
         id: voice_id.to_string(),
         name: voice_id.to_string(),
@@ -139,22 +141,64 @@ pub async fn synthesize_sections(
     let mut manifest_chapters: Vec<ManifestChapter> = Vec::with_capacity(total);
     let mut cursor_ms = 0i64;
 
+    // El avance se mide por texto leído y no por capítulos: un prólogo de una
+    // página no debe pesar lo mismo que un capítulo de cuarenta.
+    let total_units = sections.iter().map(SourceSection::utf16_len).sum::<usize>();
+    let total_units = total_units.max(1) as f64;
+    let mut done_units = 0usize;
+    let settings_key = serde_json::to_string(&(voice_id, &narration, &cast_key))?;
+
     for (index, section) in sections.iter().enumerate() {
         if let Some(control) = control {
             control.checkpoint().await?;
         }
-        if let Some(app) = app {
-            emit_progress(
-                app,
-                AudiobookProgressEvent {
-                    audiobook_id: Some(context_id.to_string()),
-                    phase: "synthesizing".to_string(),
-                    chapter: index + 1,
-                    total_chapters: total,
-                    percent: (index as f64 / total as f64) * 90.0,
-                    message: format!("Sintetizando «{}»", section.title),
-                },
-            );
+        let section_units = section.utf16_len();
+        let base_percent = done_units as f64 / total_units * 90.0;
+        let section_percent = section_units as f64 / total_units * 90.0;
+        done_units += section_units;
+        let report = |percent: f64| {
+            if let Some(app) = app {
+                emit_progress(
+                    app,
+                    AudiobookProgressEvent {
+                        audiobook_id: Some(context_id.to_string()),
+                        phase: "synthesizing".to_string(),
+                        chapter: index + 1,
+                        total_chapters: total,
+                        percent,
+                        message: format!("Sintetizando «{}»", section.title),
+                    },
+                );
+            }
+        };
+        report(base_percent);
+
+        let wav_path = workspace.join(format!("chapter-{index:04}.wav"));
+        let key = checkpoint::key(&settings_key, section);
+        if let Some(saved) = checkpoint::load(&wav_path, &key) {
+            // Repite el reparto para que las voces de los capítulos que faltan
+            // se asignen igual que en la ejecución interrumpida.
+            for character in &saved.characters {
+                cast_resolver.voice_for(Some(character));
+            }
+            let start_ms = cursor_ms;
+            cursor_ms += saved.duration_ms;
+            chapters.push(MuxChapter {
+                title: section.title.clone(),
+                path: wav_path,
+                duration_ms: saved.duration_ms,
+            });
+            manifest_chapters.push(ManifestChapter {
+                index: manifest_chapters.len(),
+                title: section.title.clone(),
+                start_ms,
+                end_ms: cursor_ms,
+                section: section.section,
+                offset_start: section.offset_start,
+                offset_end: section.offset_end,
+                karaoke: saved.karaoke,
+            });
+            continue;
         }
 
         let source = SourceText {
@@ -169,9 +213,17 @@ pub async fn synthesize_sections(
 
         let mut samples: Vec<i16> = Vec::new();
         let mut karaoke: Vec<KaraokeLine> = Vec::new();
+        let mut spoken_by: Vec<String> = Vec::new();
+        let chunk_total = sequence.chunks.len().max(1) as f64;
+        let mut reported = base_percent;
         for (chunk_index, chunk) in sequence.chunks.iter().enumerate() {
             if let Some(control) = control {
                 control.checkpoint().await?;
+            }
+            let percent = base_percent + section_percent * chunk_index as f64 / chunk_total;
+            if percent - reported >= 0.5 {
+                reported = percent;
+                report(percent);
             }
             if chunk.speech.trim().is_empty() {
                 continue;
@@ -185,6 +237,11 @@ pub async fn synthesize_sections(
                 .character
                 .as_deref()
                 .filter(|name| *name != crate::tts::NARRATOR);
+            if let Some(name) = chunk_character
+                && !spoken_by.iter().any(|known| known == name)
+            {
+                spoken_by.push(name.to_string());
+            }
             let chunk_voice = cast_resolver.voice_for(chunk_character);
             let synthesized = state
                 .tts
@@ -207,9 +264,17 @@ pub async fn synthesize_sections(
             continue;
         }
 
-        let wav_path = workspace.join(format!("chapter-{index:04}.wav"));
-        audio::write_wav(&wav_path, &samples)?;
         let duration_ms = audio::duration_ms(samples.len());
+        checkpoint::save(
+            &wav_path,
+            &samples,
+            &ChapterCheckpoint {
+                key,
+                duration_ms,
+                characters: spoken_by,
+                karaoke: karaoke.clone(),
+            },
+        )?;
         let start_ms = cursor_ms;
         let end_ms = cursor_ms + duration_ms;
         cursor_ms = end_ms;
@@ -344,6 +409,35 @@ pub async fn generate(
             .await?;
     }
 
+    let scope_json = serde_json::to_string(&scope)?;
+    let narration_json = serde_json::to_string(&narration)?;
+    let cast_json = serde_json::to_string(&cast)?;
+
+    // La misma petición ya se interrumpió antes (cierre de la app, fallo o
+    // cancelación): se continúa esa ficha en vez de empezar otra de cero.
+    let interrupted = state
+        .storage
+        .audiobooks
+        .list_by_book(&book.id)
+        .await?
+        .into_iter()
+        .find(|item| {
+            matches!(
+                item.status,
+                AudiobookStatus::Failed | AudiobookStatus::Cancelled
+            ) && item.origin == origin
+                && item.owner_account_id == state.identity.account.id
+                && item.voice_id.as_deref() == Some(voice_id)
+                && item.scope.as_deref() == Some(scope_json.as_str())
+                && item.narration.as_deref() == Some(narration_json.as_str())
+                && item.cast.as_deref() == Some(cast_json.as_str())
+                && checkpoint::saved_chapters(&checkpoint::workspace(&state.layout.root, &item.id))
+                    > 0
+        });
+    if let Some(interrupted) = interrupted {
+        return regenerate(state, app, &interrupted.id, narration, cast, control).await;
+    }
+
     let sections = resolve_sections(state, &book, &scope).await?;
     if sections.is_empty() {
         return Err(KoraError::Unsupported(
@@ -351,9 +445,6 @@ pub async fn generate(
         ));
     }
 
-    let scope_json = serde_json::to_string(&scope)?;
-    let narration_json = serde_json::to_string(&narration)?;
-    let cast_json = serde_json::to_string(&cast)?;
     let mut audiobook = state
         .storage
         .audiobooks
@@ -583,11 +674,7 @@ async fn generate_inner(
     sections: &[SourceSection],
     audiobook: &mut Audiobook,
 ) -> Result<()> {
-    let workspace = state
-        .layout
-        .root
-        .join("tmp")
-        .join(format!("audiobook-{}", audiobook.id));
+    let workspace = checkpoint::workspace(&state.layout.root, &audiobook.id);
 
     let synthesis = synthesize_sections(
         state,
@@ -609,7 +696,8 @@ async fn generate_inner(
     let synthesized = match synthesis {
         Ok(synthesized) => synthesized,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&workspace);
+            // Los capítulos ya narrados se conservan para que «Reanudar»
+            // continúe desde aquí. Se borran al terminar o eliminar la ficha.
             if matches!(error, KoraError::Cancelled(_)) {
                 return Err(error);
             }
@@ -702,12 +790,7 @@ async fn resolve_epub(
 pub fn epub_sections(path: &std::path::Path, scope: &AudiobookScope) -> Result<Vec<SourceSection>> {
     let service = ReaderService::new();
     let document = service.inspect_epub(path)?;
-    let indices: Vec<usize> = match scope {
-        AudiobookScope::FullBook => (0..document.sections.len()).collect(),
-        AudiobookScope::Chapter { section } | AudiobookScope::Selection { section, .. } => {
-            vec![*section]
-        }
-    };
+    let indices = scope.indices(document.sections.len())?;
 
     let mut sections = Vec::new();
     for index in indices {
@@ -751,18 +834,7 @@ async fn resolve_pdf(
     scope: &AudiobookScope,
 ) -> Result<Vec<SourceSection>> {
     let page_count = pdf_page_count(state, book).await?;
-    let indices: Vec<usize> = match scope {
-        AudiobookScope::FullBook => (0..page_count).collect(),
-        AudiobookScope::Chapter { section } | AudiobookScope::Selection { section, .. } => {
-            if *section >= page_count {
-                return Err(KoraError::InvalidInput(format!(
-                    "la página {} está fuera del documento",
-                    section + 1
-                )));
-            }
-            vec![*section]
-        }
-    };
+    let indices = scope.indices(page_count)?;
 
     let mut sections = Vec::new();
     for page in indices {

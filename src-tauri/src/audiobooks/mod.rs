@@ -2,6 +2,7 @@ pub mod ai_chapters;
 pub mod audio;
 pub mod cast;
 pub mod chapters;
+pub mod checkpoint;
 pub mod dsp;
 pub mod engine;
 pub mod import;

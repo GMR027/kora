@@ -1,19 +1,24 @@
 <script lang="ts">
-  import { convertFileSrc } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onDestroy, onMount, tick } from "svelte";
   import { fade } from "svelte/transition";
+  import { get } from "svelte/store";
+  import { lastMarkerColor, markerColors, reactionOptions, rememberMarkerColor } from "../lib/annotations";
   import AnnotationPanel from "../lib/components/AnnotationPanel.svelte";
+  import ReaderShelf from "../lib/components/ReaderShelf.svelte";
+  import SelectionToolbar from "../lib/components/SelectionToolbar.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import PdfView from "./PdfView.svelte";
   import { appearance } from "../lib/appearance";
   import { t, translate } from "../lib/i18n";
-  import { readerOverlayOpen } from "../lib/readerOverlay";
+  import { readerBookOpen, readerFocusMode, readerOverlayOpen } from "../lib/readerOverlay";
   import { ttsAutoAdvance } from "../lib/ttsPlayer";
   import {
+    addExtract,
     addMarker,
     addNote,
+    addReaction,
     aiChat,
     aiStatus,
     errorMessage,
@@ -71,6 +76,7 @@
     MirrorStatus,
     MirrorTtsEvent,
     ModelDownloadProgress,
+    Note,
     PeerInfo,
     PracticeHistoryEntry,
     PracticeResult,
@@ -95,31 +101,17 @@
     autoListen = false,
     onExit,
     onSettings,
+    onCreateAudiobook,
   }: {
     bookId?: string | null;
     initialLocator?: Locator | null;
     autoListen?: boolean;
     onExit?: () => void;
     onSettings?: () => void;
+    onCreateAudiobook?: (bookId: string) => void;
   } = $props();
 
-  const colors = [
-    "#ffd166",
-    "#8ecae6",
-    "#b7e4c7",
-    "#ffb4a2",
-    "#cdb4db",
-    "#f4a261",
-    "#90be6d",
-    "#e9c46a",
-  ];
-  const quickReactions: { kind: ReactionKind; emoji: string; label: string }[] = [
-    { kind: "like", emoji: "👍", label: "Me gusta" },
-    { kind: "surprise", emoji: "😮", label: "Sorpresa" },
-    { kind: "tension", emoji: "😬", label: "Tensión" },
-    { kind: "boredom", emoji: "😴", label: "Aburrimiento" },
-    { kind: "emotion", emoji: "🥹", label: "Emoción" },
-  ];
+  const colors = markerColors.map((color) => color.value);
   const fontStacks: Record<string, string> = {
     newsreader: '"Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif',
     literata: '"Literata", "Newsreader", Georgia, serif',
@@ -149,7 +141,7 @@
 
   interface DecorationMark {
     id: string;
-    kind: "extract" | "reaction";
+    kind: "extract" | "reaction" | "note";
     rects: MarkRect[];
     title: string;
     emoji: string | null;
@@ -163,11 +155,11 @@
     end: number;
     text: string;
     x: number;
-    y: number;
+    top: number;
+    bottom: number;
   }
 
   let books = $state<BookSummary[]>([]);
-  let selectedBookId = $state("");
   let session = $state<ReaderSession | null>(null);
   let settings = $state<ReaderSettings | null>(null);
   let chapter = $state<ChapterContent | null>(null);
@@ -175,6 +167,7 @@
   let annotations = $state<Annotation[]>([]);
   let extracts = $state<Extract[]>([]);
   let reactions = $state<Reaction[]>([]);
+  let notes = $state<Note[]>([]);
   let marks = $state<Mark[]>([]);
   let decorations = $state<DecorationMark[]>([]);
   let chapterProgress = $state(0);
@@ -188,7 +181,7 @@
   let selection = $state<SelectionInfo | null>(null);
   let activeAnnotation = $state<Annotation | null>(null);
   let annotationNote = $state("");
-  let annotationColor = $state(colors[0]);
+  let annotationColor = $state(lastMarkerColor());
   let extractNotice = $state<string | null>(null);
   let annotationsOpen = $state(false);
   let ttsPanelOpen = $state(false);
@@ -197,7 +190,14 @@
   let ttsDragging = $state(false);
   let ttsDragStart = 0;
   let excerptTts = $state(false);
-  let annotationsTab = $state<"marker" | "note" | "extract" | "reaction">("marker");
+  let annotationsTab = $state<"marker" | "note" | "extract" | "reaction" | null>(null);
+  let composeToken = $state(0);
+  let moreOpen = $state(false);
+  let pageEndEl = $state<HTMLElement | null>(null);
+  /** Punto del que se partió en el último salto, para poder volver. */
+  let returnPoint = $state<{ section: number; offset: number } | null>(null);
+  /** Posición del control deslizante mientras se arrastra (0–1). */
+  let scrubbing = $state<number | null>(null);
   let annotationsRefresh = $state(0);
   let voiceRecordToken = $state(0);
   let panelAnchor = $state<AnnotationAnchor | null>(null);
@@ -416,6 +416,15 @@
       text: "",
     };
   });
+  // Unos 1 350 caracteres por minuto: lectura silenciosa media en español.
+  let minutesLeft = $derived(
+    chapter ? Math.ceil((chapter.charCount * (1 - chapterProgress)) / 1350) : 0,
+  );
+  let scrubSection = $derived(
+    scrubbing === null
+      ? chapterIndex
+      : Math.min(sectionCount - 1, Math.floor(scrubbing * sectionCount)),
+  );
   let themeClass = $derived(`theme-${settings?.theme ?? "light"}`);
   let surfaceTexture = $derived(
     settings?.texture === "inherit"
@@ -445,8 +454,55 @@
     readerOverlayOpen.set(aiOpen);
   });
 
+  $effect(() => {
+    readerBookOpen.set(session !== null);
+    if (!session || isPdf) readerFocusMode.set(false);
+  });
+
+  let bookOpen = $derived(session !== null);
+  let panelOpen = $derived(
+    Boolean(
+      tocOpen ||
+        settingsOpen ||
+        termPanelOpen ||
+        practiceOpen ||
+        activeAnnotation ||
+        characterPanelOpen ||
+        voicePickerOpen ||
+        mirrorOpen ||
+        aiOpen ||
+        annotationsOpen,
+    ),
+  );
+
+  // Android convierte el gesto Atrás en un retroceso del historial. Con un
+  // libro abierto cierra, por orden: panel, modo concentración y libro.
+  $effect(() => {
+    if (!bookOpen || !onExit || !window.matchMedia("(pointer: coarse)").matches) return;
+    const enter = () => history.pushState({ koraReader: true }, "");
+    const onBack = () => {
+      if (panelOpen || selection || moreOpen) {
+        closeReaderPanels();
+        enter();
+      } else if (get(readerFocusMode)) {
+        void setFocusMode(false);
+        enter();
+      } else {
+        onExit?.();
+      }
+    };
+    enter();
+    window.addEventListener("popstate", onBack);
+    return () => {
+      window.removeEventListener("popstate", onBack);
+      if (history.state?.koraReader) history.back();
+    };
+  });
+
   onDestroy(() => {
     readerOverlayOpen.set(false);
+    readerFocusMode.set(false);
+    readerBookOpen.set(false);
   });
 
   onMount(() => {
@@ -458,11 +514,12 @@
     void refreshTtsStatus();
 
     const handleResize = () => {
-      const fraction = chapterProgress;
+      // El texto se vuelve a maquetar: se conserva el pasaje, no el porcentaje.
+      const offset = currentReadingOffset();
       const index = chapterIndex;
       void measure().then(() => {
         if (disposed || chapterIndex !== index) return;
-        scrollToFraction(fraction);
+        scrollToOffset(offset);
         scheduleMarks();
         scheduleTtsRects();
       });
@@ -470,6 +527,7 @@
 
     window.addEventListener("resize", handleResize);
     window.addEventListener("keydown", onKeydown);
+    document.addEventListener("selectionchange", onSelectionChange);
 
     return () => {
       disposed = true;
@@ -478,6 +536,9 @@
       sessionRequest += 1;
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("keydown", onKeydown);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      clearTimeout(selectionTimer);
+      clearTimeout(noticeTimer);
       clearTimeout(progressTimer);
       clearTimeout(settingsTimer);
       clearTimeout(ttsSettingsTimer);
@@ -688,16 +749,6 @@
     }
   }
 
-  async function openSelected() {
-    if (selectedBookId) {
-      await openBook(selectedBookId);
-    }
-  }
-
-  function coverSrc(book: BookSummary): string | null {
-    return book.coverPath ? convertFileSrc(book.coverPath) : null;
-  }
-
   async function openBook(id: string, locator: Locator | null = null) {
     const request = ++openRequest;
     chapterRequest += 1;
@@ -745,6 +796,8 @@
     handoff = null;
     ttsError = null;
     extractNotice = null;
+    returnPoint = null;
+    moreOpen = false;
     ttsPanelOpen = false;
     ttsPlayerHidden = false;
     selection = null;
@@ -775,7 +828,6 @@
       if (disposed || request !== openRequest) return;
       session = opened;
       settings = opened.settings;
-      selectedBookId = id;
       failedBookId = null;
       bookProgress = opened.progress;
       chapterIndex = Math.min(
@@ -903,6 +955,7 @@
   }
 
   function closeReaderPanels() {
+    moreOpen = false;
     tocOpen = false;
     settingsOpen = false;
     termPanelOpen = false;
@@ -1104,6 +1157,13 @@
     }
   }
 
+  function openNavigation(tab: "index" | "search") {
+    const next = !(tocOpen && tocTab === tab);
+    closeReaderPanels();
+    tocTab = tab;
+    tocOpen = next;
+  }
+
   function openAiPanel() {
     aiOpen = !aiOpen;
     if (aiOpen) {
@@ -1160,6 +1220,14 @@
     }
   }
 
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function flashNotice(message: string) {
+    clearTimeout(noticeTimer);
+    extractNotice = message;
+    noticeTimer = setTimeout(() => (extractNotice = null), 2400);
+  }
+
   async function addBookmark() {
     if (!session || !chapter) return;
     const offset = currentReadingOffset();
@@ -1176,8 +1244,7 @@
       });
       annotations = [...annotations, annotation];
       annotationsRefresh += 1;
-      extractNotice = translate("reader.bookmarkSaved");
-      window.setTimeout(() => (extractNotice = null), 2400);
+      flashNotice(translate("reader.bookmarkSaved"));
     } catch (cause) {
       error = errorMessage(cause);
     }
@@ -1210,8 +1277,7 @@
     ].join("\n\n");
     const copied = await copyText(citation);
     if (copied) {
-      extractNotice = translate("reader.copiedQuote");
-      window.setTimeout(() => (extractNotice = null), 2400);
+      flashNotice(translate("reader.copiedQuote"));
     }
   }
 
@@ -1335,6 +1401,7 @@
   async function openSearchHit(hit: { section: number; offset: number }) {
     if (!session) return;
     tocOpen = false;
+    rememberReturnPoint();
     if (hit.section === chapterIndex) {
       scrollToOffset(hit.offset);
       return;
@@ -1374,6 +1441,12 @@
       1,
       paged ? scrollerEl.clientWidth : scrollerEl.clientHeight,
     );
+    if (paged && contentEl && pageEndEl) {
+      // El desbordamiento de las columnas no incluye el margen final: este
+      // tope alarga el recorrido hasta completar la última página.
+      const pages = Math.max(1, Math.ceil((contentEl.scrollWidth - 1) / size));
+      pageEndEl.style.left = `${pages * size - 1}px`;
+    }
     const total = paged ? scrollerEl.scrollWidth : scrollerEl.scrollHeight;
     const max = Math.max(0, total - size);
     // `ceil` mantiene la última página parcial; el desplazamiento real de esa
@@ -1542,6 +1615,102 @@
     await loadChapter(index, fromEnd ? Number.MAX_SAFE_INTEGER : 0);
   }
 
+  function rememberReturnPoint() {
+    if (!chapter) return;
+    returnPoint = { section: chapterIndex, offset: currentReadingOffset() };
+  }
+
+  async function goBackToReturnPoint() {
+    const point = returnPoint;
+    if (!point) return;
+    returnPoint = null;
+    if (point.section === chapterIndex) scrollToOffset(point.offset);
+    else await loadChapter(point.section, point.offset);
+  }
+
+  async function jumpToProgress(value: number) {
+    if (!session || sectionCount === 0) return;
+    const position = Math.min(0.9999, Math.max(0, value)) * sectionCount;
+    const section = Math.floor(position);
+    rememberReturnPoint();
+    if (section !== chapterIndex) {
+      await persistProgress();
+      await loadChapter(section);
+    }
+    scrollToFraction(position - section);
+    updateProgressFromScroll();
+  }
+
+  /** Muestra u oculta todas las barras sin perder el pasaje que se leía. */
+  async function setFocusMode(value: boolean) {
+    const offset = currentReadingOffset();
+    closeReaderPanels();
+    readerFocusMode.set(value);
+    await tick();
+    await measure();
+    scrollToOffset(offset);
+    scheduleMarks();
+    scheduleTtsRects();
+  }
+
+  let touchStart: { x: number; y: number; time: number } | null = null;
+
+  function onTouchStart(event: TouchEvent) {
+    const touch = event.touches[0];
+    touchStart =
+      event.touches.length === 1
+        ? { x: touch.clientX, y: touch.clientY, time: event.timeStamp }
+        : null;
+  }
+
+  function onTouchEnd(event: TouchEvent) {
+    const start = touchStart;
+    touchStart = null;
+    if (!start || hasTextSelection()) return;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const elapsed = event.timeStamp - start.time;
+    const target = event.target as HTMLElement | null;
+
+    if (settings?.mode === "paged" && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      void pageStep(dx < 0 ? 1 : -1);
+      return;
+    }
+    if (Math.hypot(dx, dy) > 10 || elapsed > 350) return;
+    if (target?.closest("a, button, input")) return;
+    if (selection) {
+      closeSelectionBar();
+      return;
+    }
+    // En modo paginado los bordes pasan página; el centro alterna las barras.
+    const side = touch.clientX / window.innerWidth;
+    if (settings?.mode === "paged" && side < 0.25) void pageStep(-1);
+    else if (settings?.mode === "paged" && side > 0.75) void pageStep(1);
+    else void setFocusMode(!$readerFocusMode);
+  }
+
+  function hasTextSelection(): boolean {
+    const current = window.getSelection();
+    return Boolean(current && !current.isCollapsed);
+  }
+
+  let selectionTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * En táctil, mover los tiradores de la selección no emite `mouseup`. Solo se
+   * atiende a selecciones con texto: al pulsar una acción, el sistema puede
+   * vaciarla antes de que llegue el clic.
+   */
+  function onSelectionChange() {
+    clearTimeout(selectionTimer);
+    if (!window.matchMedia("(pointer: coarse)").matches) return;
+    if (annotationsOpen || !hasTextSelection()) return;
+    selectionTimer = setTimeout(() => {
+      if (hasTextSelection()) captureSelection();
+    }, 220);
+  }
+
   async function measure() {
     if (!scrollerEl) return;
     // El ancho útil es el del escenario, no el de la hoja: la hoja está
@@ -1563,6 +1732,7 @@
 
   function scrollToFraction(fraction: number) {
     if (!scrollerEl) return;
+    updatePageMetrics();
 
     const clamped = Math.min(1, Math.max(0, fraction));
     const paged = settings?.mode === "paged";
@@ -1689,6 +1859,7 @@
     }
 
     const panelOpen =
+      moreOpen ||
       tocOpen ||
       settingsOpen ||
       termPanelOpen ||
@@ -1704,7 +1875,13 @@
       return;
     }
 
-    if (event.key === "ArrowRight" || event.key === "PageDown") {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "f" && session && !isPdf) {
+      event.preventDefault();
+      void setFocusMode(!$readerFocusMode);
+    } else if (event.key === "Escape" && $readerFocusMode) {
+      void setFocusMode(false);
+    } else if (event.key === "ArrowRight" || event.key === "PageDown") {
       event.preventDefault();
       void pageStep(1);
     } else if (event.key === "ArrowLeft" || event.key === "PageUp") {
@@ -1766,7 +1943,8 @@
       end,
       text,
       x: rect.left + rect.width / 2,
-      y: rect.top,
+      top: rect.top,
+      bottom: rect.bottom,
     };
   }
 
@@ -2018,15 +2196,39 @@
       }
       const rects = textRects(reaction.offsetStart, reaction.offsetEnd, rootRect);
       if (rects.length > 0) {
-        const meta = quickReactions.find((item) => item.kind === reaction.kind);
+        const meta = reactionOptions.find((item) => item.kind === reaction.kind);
         const anchorLeft =
           lineStartLeft(reaction.offsetStart, rootRect) ?? rects[0].left;
         nextDecorations.push({
           id: reaction.id,
           kind: "reaction",
           rects,
-          title: meta?.label ?? "Reacción",
+          title: meta ? translate(meta.label) : "",
           emoji: meta?.emoji ?? "💬",
+          offset: slotFor(anchorLeft, rects[0]),
+          anchorLeft,
+        });
+      }
+    }
+
+    for (const note of notes) {
+      if (
+        note.chapterIndex !== chapterIndex ||
+        note.offsetStart == null ||
+        note.offsetEnd == null ||
+        note.offsetEnd <= note.offsetStart
+      ) {
+        continue;
+      }
+      const rects = textRects(note.offsetStart, note.offsetEnd, rootRect);
+      if (rects.length > 0) {
+        const anchorLeft = lineStartLeft(note.offsetStart, rootRect) ?? rects[0].left;
+        nextDecorations.push({
+          id: note.id,
+          kind: "note",
+          rects,
+          title: note.title ?? note.body.slice(0, 120),
+          emoji: null,
           offset: slotFor(anchorLeft, rects[0]),
           anchorLeft,
         });
@@ -2099,8 +2301,9 @@
   }
 
   function openAnnotations(
-    tab: "marker" | "note" | "extract" | "reaction",
+    tab: "marker" | "note" | "extract" | "reaction" | null = null,
   ) {
+    moreOpen = false;
     panelAnchor = captureAnchor();
     annotationsTab = tab;
     annotationsOpen = true;
@@ -2115,6 +2318,47 @@
     annotationsRefresh += 1;
   }
 
+  /** Pasaje elegido; se consume para que la selección no quede activa. */
+  function takeSelection() {
+    const anchor = captureAnchor();
+    closeSelectionBar();
+    return {
+      bookId: session!.bookId,
+      chapterIndex: anchor.section,
+      offsetStart: anchor.offsetStart,
+      offsetEnd: anchor.offsetEnd,
+      text: anchor.text.trim(),
+    };
+  }
+
+  function composeNote() {
+    panelAnchor = captureAnchor();
+    closeSelectionBar();
+    composeToken += 1;
+  }
+
+  async function saveQuote() {
+    if (!session || !selection) return;
+    try {
+      await addExtract({ ...takeSelection(), note: null, citation: null });
+      flashNotice(translate("annot.quoteSaved"));
+      await refreshMarkers();
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
+
+  async function reactToSelection(kind: ReactionKind) {
+    if (!session || !selection) return;
+    try {
+      await addReaction({ ...takeSelection(), kind, text: null });
+      flashNotice(translate("annot.reactionSaved"));
+      await refreshMarkers();
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
+
   function closeAnnotations() {
     annotationsOpen = false;
     panelAnchor = null;
@@ -2127,16 +2371,19 @@
     const nextAnnotations: Annotation[] = [];
     const nextExtracts: Extract[] = [];
     const nextReactions: Reaction[] = [];
+    const nextNotes: Note[] = [];
 
     for (const entry of entries) {
       if (entry.type === "marker") nextAnnotations.push(entry.data);
       else if (entry.type === "extract") nextExtracts.push(entry.data);
       else if (entry.type === "reaction") nextReactions.push(entry.data);
+      else if (entry.type === "note") nextNotes.push(entry.data);
     }
 
     annotations = nextAnnotations;
     extracts = nextExtracts;
     reactions = nextReactions;
+    notes = nextNotes;
   }
 
   async function refreshMarkers() {
@@ -2148,6 +2395,7 @@
 
   async function jumpToAnnotation(section: number, offset: number) {
     if (!session) return;
+    rememberReturnPoint();
     if (section === chapterIndex) {
       scrollToOffset(offset);
       return;
@@ -2913,7 +3161,7 @@
   }
 </script>
 
-<section class="reader">
+<section class="reader" class:focus={$readerFocusMode}>
   <header class="toolbar">
     <div class="toolbar-context">
       <div class="heading">
@@ -2943,19 +3191,11 @@
       </div>
     </div>
 
-    {#if session}
+    {#if session && isPdf}
       <div class="progress" aria-label={$t("reader.readingProgress")}>
         <div class="progress-meta">
           <span>{$t("reader.bookProgress", { percent: Math.round(bookProgress * 100) })}</span>
-          {#if isPdf}
-            <span>{$t("reader.pageOf", { page: pdfPage + 1, total: pdfPageCount })}</span>
-          {:else}
-            {#if settings?.mode === "paged"}
-              <span>{$t("reader.pageOf", { page: pageIndex, total: pageCount })}</span>
-            {:else}
-              <span>{$t("reader.chapterProgress", { percent: Math.round(chapterProgress * 100) })}</span>
-            {/if}
-          {/if}
+          <span>{$t("reader.pageOf", { page: pdfPage + 1, total: pdfPageCount })}</span>
         </div>
         <span class="progress-track">
           <span class="progress-fill" style:width={`${bookProgress * 100}%`}></span>
@@ -2965,46 +3205,17 @@
     </div>
 
     {#if session}
-      <div class="toolbar-actions">
-        <div class="controls">
+      <div class="controls">
         {#if !isPdf}
           <button
             class="ghost"
-            class:active={tocOpen && tocTab === "index"}
-            aria-expanded={tocOpen && tocTab === "index"}
+            class:active={tocOpen}
+            aria-expanded={tocOpen}
             aria-label={$t("reader.contents")}
             title={$t("reader.contents")}
-            onclick={() => {
-              if (tocOpen && tocTab === "index") {
-                tocOpen = false;
-                return;
-              }
-              tocTab = "index";
-              tocOpen = true;
-              settingsOpen = false;
-              aiOpen = false;
-              annotationsOpen = false;
-            }}
+            onclick={() => openNavigation("index")}
           >
-            <Icon name="list" size={17} />
-            <span class="control-label">{$t("reader.contents")}</span>
-          </button>
-          <button
-            class="ghost"
-            class:active={tocOpen && tocTab === "search"}
-            aria-expanded={tocOpen && tocTab === "search"}
-            aria-label={$t("reader.searchBook")}
-            title={$t("reader.searchBook")}
-            onclick={() => {
-              tocTab = "search";
-              tocOpen = true;
-                        settingsOpen = false;
-              aiOpen = false;
-              annotationsOpen = false;
-            }}
-          >
-            <Icon name="search" size={17} />
-            <span class="control-label">{$t("reader.searchBook")}</span>
+            <Icon name="list" size={19} />
           </button>
         {/if}
         <button
@@ -3014,12 +3225,9 @@
           aria-label={$t("reader.settings")}
           title={$t("reader.settings")}
           onclick={() => {
-            settingsOpen = !settingsOpen;
-            if (settingsOpen) {
-              tocOpen = false;
-              aiOpen = false;
-              annotationsOpen = false;
-                      }
+            const next = !settingsOpen;
+            closeReaderPanels();
+            settingsOpen = next;
           }}
         >
           Aa
@@ -3032,44 +3240,12 @@
             aria-label={$t("reader.listen")}
             title={$t("reader.listen")}
             onclick={() => {
-              if (ttsPanelOpen) {
-                ttsPanelOpen = false;
-              } else {
-                openTtsPanel();
-              }
+              moreOpen = false;
+              if (ttsPanelOpen) ttsPanelOpen = false;
+              else openTtsPanel();
             }}
           >
-            <Icon name="headphones" size={17} />
-            <span class="control-label">{$t("reader.listen")}</span>
-          </button>
-          <button
-            class="ghost"
-            aria-label={$t("reader.addBookmark")}
-            title={$t("reader.addBookmark")}
-            onclick={addBookmark}
-          >
-            <Icon name="bookmark" size={17} />
-          </button>
-          <button
-            class="ghost control-fullscreen"
-            class:active={isFullscreen}
-            aria-pressed={isFullscreen}
-            aria-label={$t("reader.fullscreen")}
-            title={$t("reader.fullscreen")}
-            onclick={toggleFullscreen}
-          >
-            <Icon name="expand" size={17} />
-          </button>
-          <button
-            class="ghost"
-            class:active={aiOpen}
-            aria-expanded={aiOpen}
-            aria-label={$t("reader.ai")}
-            title={$t("reader.ai")}
-            onclick={openAiPanel}
-          >
-            <Icon name="sparkles" size={17} />
-            <span class="control-label">{$t("reader.ai")}</span>
+            <Icon name="headphones" size={19} />
           </button>
           <button
             class="ghost"
@@ -3077,121 +3253,143 @@
             aria-expanded={annotationsOpen}
             aria-label={$t("reader.annotations")}
             title={$t("reader.annotations")}
-            onclick={() => openAnnotations("marker")}
+            onclick={() => openAnnotations()}
           >
-            <Icon name="diary" size={17} />
-            <span class="control-label">{$t("reader.annotations")}</span>
+            <Icon name="diary" size={19} />
           </button>
           <button
-            class="ghost control-metrics"
-            aria-label={$t("reader.metrics")}
-            title={$t("reader.metrics")}
-            onclick={openPracticePanel}
+            class="ghost desktop-only"
+            aria-label={$t("reader.addBookmark")}
+            title={$t("reader.addBookmark")}
+            onclick={addBookmark}
           >
-            <Icon name="chart" size={17} />
-            <span class="control-label">{$t("reader.metrics")}</span>
-          </button>
-          <button
-            class="ghost control-mirror"
-            class:active={mirrorOpen}
-            aria-expanded={mirrorOpen}
-            aria-label={$t("reader.mirror")}
-            title={$t("reader.mirror")}
-            onclick={openMirrorPanel}
-          >
-            <Icon name="sync" size={17} />
-            <span class="control-label">{$t("reader.mirror")}</span>
+            <Icon name="bookmark" size={19} />
           </button>
         {/if}
-        </div>
+        {#if !isPdf || onCreateAudiobook}
+          <button
+            class="ghost"
+            class:active={moreOpen}
+            aria-expanded={moreOpen}
+            aria-haspopup="menu"
+            aria-label={$t("reader.more")}
+            title={$t("reader.more")}
+            onclick={() => {
+              const next = !moreOpen;
+              closeReaderPanels();
+              moreOpen = next;
+            }}
+          >
+            <Icon name="more" size={19} />
+          </button>
+        {/if}
       </div>
+
+      {#if moreOpen}
+        <div class="more-menu" role="menu" aria-label={$t("reader.more")}>
+          {#if !isPdf}
+            <button role="menuitem" onclick={() => setFocusMode(true)}>
+              <Icon name="expand" size={18} />
+              <span>
+                {$t("reader.focusMode")}
+                <small>{$t("reader.focusModeHelp")}</small>
+              </span>
+            </button>
+            <button
+              class="mobile-only"
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                void addBookmark();
+              }}
+            >
+              <Icon name="bookmark" size={18} /><span>{$t("reader.addBookmark")}</span>
+            </button>
+            <button role="menuitem" onclick={() => openNavigation("search")}>
+              <Icon name="search" size={18} /><span>{$t("reader.searchBook")}</span>
+            </button>
+            <button
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                openAiPanel();
+              }}
+            >
+              <Icon name="sparkles" size={18} /><span>{$t("reader.ai")}</span>
+            </button>
+          {/if}
+          {#if onCreateAudiobook}
+            <button
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                if (session) onCreateAudiobook?.(session.bookId);
+              }}
+            >
+              <Icon name="waveform" size={18} /><span>{$t("reader.createAudiobook")}</span>
+            </button>
+          {/if}
+          {#if !isPdf}
+            <button
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                void openPracticePanel();
+              }}
+            >
+              <Icon name="chart" size={18} /><span>{$t("reader.metrics")}</span>
+            </button>
+            <button
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                void openMirrorPanel();
+              }}
+            >
+              <Icon name="sync" size={18} /><span>{$t("reader.mirror")}</span>
+            </button>
+            <button
+              class="desktop-only"
+              role="menuitem"
+              onclick={() => {
+                moreOpen = false;
+                void toggleFullscreen();
+              }}
+            >
+              <Icon name="expand" size={18} /><span>{$t("reader.fullscreen")}</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
     {/if}
   </header>
 
-  {#if session && !isPdf && selection}
-    <div
-      class="selection-bar"
-      role="region"
-      aria-label={$t("reader.selectionActions")}
-    >
-      <span class="selection-bar-quote" title={selection.text}>
-        {selection.text}
-      </span>
-      <div class="selection-bar-colors">
-        <span class="selection-bar-label">{$t("reader.highlight")}</span>
-        {#each colors as color (color)}
-          <button
-            class="selection-color"
-            style:background={color}
-            aria-label={$t("reader.highlightWith", { color })}
-            title={$t("reader.highlightWith", { color })}
-            onclick={() => {
-              annotationColor = color;
-              void markSelection("highlight", color);
-            }}
-          ></button>
-        {/each}
-      </div>
-      <button class="ghost small" onclick={() => openAnnotations("note")}>
-        <Icon name="edit" size={14} />
-        {$t("reader.note")}
-      </button>
-      <button
-        class="ghost small"
-        onclick={() => void markSelection("underline", annotationColor)}
-      >
-        {$t("reader.underline")}
-      </button>
-      <button class="ghost small" onclick={toggleSelectionTts}>
-        <Icon name="headphones" size={14} />
-        {#if excerptTts && ttsState === "playing"}
-          {$t("reader.stop")}
-        {:else if excerptTts && ttsState === "paused"}
-          {$t("reader.resume")}
-        {:else}
-          {$t("reader.listenSelection")}
-        {/if}
-      </button>
-      <button class="ghost small" onclick={copyQuote}>
-        {$t("reader.copyQuote")}
-      </button>
-      <button class="ghost small" onclick={openTermLookup}>
-        {$t("reader.termAction")}
-      </button>
-      <button
-        class="selection-bar-close"
-        aria-label={$t("common.close")}
-        title={$t("common.close")}
-        onclick={closeSelectionBar}
-      >
-        <Icon name="close" size={14} />
-      </button>
-    </div>
-  {/if}
-
-  {#if session}
-    <div class="mobile-reading-status">
-      <span class="mobile-reading-copy">
-        <Icon name="sparkles" size={13} />
-        <span>
-          {session.document.title}{#if chapter} · {chapter.title}{/if}
-        </span>
-      </span>
-      <span class="mobile-reading-score">
-        <strong>{$t("reader.bookProgress", { percent: Math.round(bookProgress * 100) })}</strong>
-        <button
-          class="mobile-reading-metrics"
-          aria-label={$t("reader.metrics")}
-          title={$t("reader.metrics")}
-          onclick={openPracticePanel}
-        >
-          <Icon name="chart" size={13} />
-        </button>
-      </span>
-      <span class="mobile-reading-track" aria-hidden="true">
-        <span style:width={`${bookProgress * 100}%`}></span>
-      </span>
-    </div>
+  {#if session && !isPdf && selection && !annotationsOpen && !termPanelOpen && !practiceOpen}
+    <SelectionToolbar
+      text={selection.text}
+      x={selection.x}
+      top={selection.top}
+      bottom={selection.bottom}
+      color={annotationColor}
+      listenLabel={excerptTts && ttsState === "playing"
+        ? $t("reader.stop")
+        : excerptTts && ttsState === "paused"
+          ? $t("reader.resume")
+          : $t("reader.listen")}
+      onHighlight={(color) => {
+        annotationColor = color;
+        rememberMarkerColor(color);
+        void markSelection("highlight", color);
+      }}
+      onUnderline={(color) => void markSelection("underline", color)}
+      onNote={composeNote}
+      onExtract={saveQuote}
+      onReact={reactToSelection}
+      onCopy={copyQuote}
+      onListen={toggleSelectionTts}
+      onLookup={openTermLookup}
+      onClose={closeSelectionBar}
+    />
   {/if}
 
   {#if handoff}
@@ -3588,56 +3786,7 @@
   {/if}
 
   {#if !session}
-    <div class="picker">
-      <div class="picker-head">
-        <span class="picker-icon"><Icon name="book" size={22} /></span>
-        <div>
-          <h2>{$t("library.open")}</h2>
-          <p class="hint">{$t("reader.pickerHelp")}</p>
-        </div>
-      </div>
-      <div class="picker-row">
-        <select bind:value={selectedBookId} aria-label={$t("reader.bookToRead")}>
-          <option value="">{$t("reader.selectBook")}</option>
-          {#each books as book (book.id)}
-            <option value={book.id}>{book.title} · {book.format.toUpperCase()}</option>
-          {/each}
-        </select>
-        <button
-          class="primary"
-          onclick={openSelected}
-          disabled={!selectedBookId || opening}
-        >
-          {opening ? $t("reader.opening") : $t("reader.read")}
-        </button>
-      </div>
-      {#if books.length === 0}
-        <p class="hint">{$t("reader.noBooks")}</p>
-      {:else}
-        <div class="recent">
-          <p class="eyebrow">{$t("reader.recent")}</p>
-          <div class="recent-row">
-            {#each books.slice(0, 5) as book (book.id)}
-              <button class="recent-book" onclick={() => openBook(book.id)}>
-                <span class="recent-cover">
-                  {#if coverSrc(book)}
-                    <img src={coverSrc(book)} alt="" loading="lazy" />
-                  {:else}
-                    <span class="recent-placeholder">{book.title.slice(0, 1)}</span>
-                  {/if}
-                  {#if book.progress > 0}
-                    <span class="recent-progress" aria-hidden="true">
-                      <span style:width={`${Math.round(book.progress * 100)}%`}></span>
-                    </span>
-                  {/if}
-                </span>
-                <span class="recent-title">{book.title}</span>
-              </button>
-            {/each}
-          </div>
-        </div>
-      {/if}
-    </div>
+    <ReaderShelf {books} {opening} onOpen={(id) => void openBook(id)} />
   {:else if isPdf && settings}
     {#key session.bookId}
       <PdfView
@@ -3661,6 +3810,8 @@
         class:spread={spreadEnabled}
         class:dim-images={dimImages}
         onscroll={onScroll}
+        ontouchstart={onTouchStart}
+        ontouchend={onTouchEnd}
         onmousemove={trackFocusLine}
         onmouseleave={() => (focusVisible = false)}
       >
@@ -3706,6 +3857,8 @@
                   >
                     {#if mark.kind === "extract"}
                       <Icon name="bookmark" size={12} />
+                    {:else if mark.kind === "note"}
+                      <Icon name="edit" size={12} />
                     {:else}
                       <span aria-hidden="true">{mark.emoji}</span>
                     {/if}
@@ -3725,6 +3878,7 @@
                 {/each}
               </div>
             </article>
+            <i class="page-end" bind:this={pageEndEl} aria-hidden="true"></i>
           {/key}
         {:else if loading}
           <p class="loading">{$t("reader.loadingChapter")}</p>
@@ -3791,6 +3945,33 @@
       </div>
     {/if}
 
+    {#if returnPoint}
+      <div class="return-chip">
+        <button onclick={goBackToReturnPoint}>
+          <span aria-hidden="true">↩</span>
+          <span>{$t("reader.returnTo", { chapter: chapterLabel(returnPoint.section) })}</span>
+        </button>
+        <button
+          class="dismiss"
+          aria-label={$t("common.close")}
+          onclick={() => (returnPoint = null)}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      </div>
+    {/if}
+
+    {#if $readerFocusMode}
+      <button
+        class="focus-exit"
+        onclick={() => setFocusMode(false)}
+        aria-label={$t("reader.exitFocus")}
+        title={$t("reader.exitFocus")}
+      >
+        <span style:width={`${bookProgress * 100}%`}></span>
+      </button>
+    {/if}
+
     <nav
       class="reader-pager"
       class:spread={spreadEnabled}
@@ -3818,10 +3999,38 @@
       </button>
 
       <div class="pager-status">
-        <strong>{chapterIndex + 1} / {sectionCount}</strong>
-        <span class="pager-title">{chapterLabel(chapterIndex)}</span>
-        <span class="pager-track" aria-hidden="true">
-          <span style:width={`${chapterProgress * 100}%`}></span>
+        <span class="pager-title">
+          {#if scrubbing !== null}
+            {scrubSection + 1} · {chapterLabel(scrubSection)}
+          {:else}
+            {chapterLabel(chapterIndex)}
+          {/if}
+        </span>
+        <input
+          class="scrubber"
+          type="range"
+          min="0"
+          max="1"
+          step="0.001"
+          value={scrubbing ?? bookProgress}
+          style:--fill={`${(scrubbing ?? bookProgress) * 100}%`}
+          aria-label={$t("reader.position")}
+          aria-valuetext={`${chapterLabel(scrubSection)}, ${Math.round((scrubbing ?? bookProgress) * 100)}%`}
+          oninput={(event) => (scrubbing = Number(event.currentTarget.value))}
+          onchange={(event) => {
+            const value = Number(event.currentTarget.value);
+            scrubbing = null;
+            void jumpToProgress(value);
+          }}
+        />
+        <span class="pager-meta">
+          <span>{Math.round((scrubbing ?? bookProgress) * 100)}%</span>
+          {#if settings?.mode === "paged"}
+            <span>{$t("reader.pageOf", { page: pageIndex, total: pageCount })}</span>
+          {/if}
+          {#if minutesLeft > 0}
+            <span class="time-left">{$t("reader.timeLeft", { minutes: minutesLeft })}</span>
+          {/if}
         </span>
       </div>
 
@@ -3855,7 +4064,11 @@
     </p>
   {/if}
 
-  {#if tocOpen || settingsOpen || termPanelOpen || practiceOpen || activeAnnotation || characterPanelOpen || voicePickerOpen || mirrorOpen || aiOpen || annotationsOpen}
+  {#if moreOpen}
+    <button class="menu-scrim" aria-label={$t("common.close")} onclick={() => (moreOpen = false)}></button>
+  {/if}
+
+  {#if panelOpen}
     <button
       class="panel-backdrop"
       aria-label={$t("common.close")}
@@ -3943,20 +4156,19 @@
       {sectionCount}
       sections={annotationSections}
       currentSection={chapterIndex}
-      {annotations}
       anchor={annotationAnchor}
       open={annotationsOpen}
       initialTab={annotationsTab}
       refreshToken={annotationsRefresh}
       recordToken={voiceRecordToken}
+      {composeToken}
       onClose={closeAnnotations}
+      onComposerClose={() => {
+        if (!annotationsOpen) panelAnchor = null;
+      }}
       onJump={jumpToAnnotation}
       onRefreshMarkers={refreshMarkers}
       onAddMarker={addBookmark}
-      onMarkSelection={markSelection}
-      onCopyQuote={copyQuote}
-      onLookup={openTermLookup}
-      onListenSelection={listenSelection}
       onError={(message) => (error = message)}
     />
   {/if}
@@ -4088,6 +4300,7 @@
                 <button
                   class:active={index === chapterIndex}
                   onclick={() => {
+                    if (index !== chapterIndex) rememberReturnPoint();
                     void goToChapter(index);
                     tocOpen = false;
                   }}
@@ -4711,107 +4924,6 @@
     min-width: 0;
   }
 
-  .toolbar-actions {
-    display: flex;
-    align-items: center;
-    flex: 0 0 auto;
-  }
-
-  .selection-bar {
-    position: absolute;
-    top: 3.6rem;
-    left: 50%;
-    z-index: 19;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.4rem 0.55rem;
-    width: min(64rem, calc(100% - 1.5rem));
-    padding: 0.4rem 0.85rem;
-    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
-    border-radius: 14px;
-    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-    box-shadow: var(--shadow-lg);
-    transform: translateX(-50%);
-  }
-
-  .selection-bar-quote {
-    flex: 1 1 16rem;
-    min-width: 8rem;
-    overflow: hidden;
-    color: var(--muted);
-    font-family: var(--font-reading);
-    font-size: 0.76rem;
-    font-style: italic;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .selection-bar-colors {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-  }
-
-  .selection-bar-label {
-    color: var(--accent);
-    font-size: 0.62rem;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-
-  .selection-color {
-    width: 20px;
-    min-width: 20px;
-    height: 20px;
-    min-height: 20px;
-    padding: 0;
-    border: 1px solid color-mix(in srgb, #000 22%, transparent);
-    border-radius: 50%;
-  }
-
-  .selection-color:hover {
-    transform: scale(1.1);
-  }
-
-  .selection-bar-close {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    min-width: 28px;
-    height: 28px;
-    min-height: 28px;
-    padding: 0;
-    border-color: transparent;
-    background: transparent;
-    color: var(--muted);
-  }
-
-  .selection-bar-close:hover {
-    background: var(--surface-2);
-    color: var(--text);
-  }
-
-  @media (max-width: 760px) {
-    .selection-bar {
-      top: 3.3rem;
-      width: calc(100% - 1rem);
-      padding: 0.4rem 0.55rem;
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
-
-    .selection-bar::-webkit-scrollbar {
-      display: none;
-    }
-
-    .selection-bar-quote {
-      display: none;
-    }
-  }
-
   .heading {
     display: flex;
     align-items: center;
@@ -4924,14 +5036,6 @@
     font-family: var(--font-display);
     font-size: 0.94rem;
     font-weight: 600;
-  }
-
-  .controls .control-metrics {
-    display: none;
-  }
-
-  .control-label {
-    display: none;
   }
 
   .tts-bar {
@@ -5384,173 +5488,6 @@
     font-size: 0.85rem;
   }
 
-  .picker {
-    display: flex;
-    flex-direction: column;
-    gap: 0.75rem;
-    width: min(42rem, calc(100% - 3rem));
-    max-width: 42rem;
-    margin: auto;
-    padding: clamp(1.4rem, 4vw, 2.2rem);
-    border: 1px solid var(--border);
-    border-radius: 20px;
-    background:
-      radial-gradient(
-        520px 240px at 50% 0%,
-        color-mix(in srgb, var(--accent) 9%, transparent),
-        transparent 72%
-      ),
-      var(--surface);
-    box-shadow: var(--shadow-md);
-  }
-
-  .picker-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.8rem;
-  }
-
-  .picker-head > div {
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-  }
-
-  .picker-icon {
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    width: 44px;
-    height: 44px;
-    border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--border));
-    border-radius: 13px;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .picker h2 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 1.4rem;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-  }
-
-  .recent {
-    margin-top: 0.7rem;
-    padding-top: 0.9rem;
-    border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-  }
-
-  .recent .eyebrow {
-    margin-bottom: 0.5rem;
-  }
-
-  .recent-row {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 0.55rem;
-  }
-
-  .recent-book {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
-    min-width: 0;
-    min-height: 0;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    text-align: left;
-  }
-
-  .recent-cover {
-    position: relative;
-    display: block;
-    width: 100%;
-    aspect-ratio: 2 / 3;
-    overflow: hidden;
-    border: 1px solid color-mix(in srgb, var(--border) 64%, transparent);
-    border-radius: 7px;
-    background: var(--surface-2);
-    box-shadow: 0 6px 14px -10px var(--shadow-color);
-    transition:
-      transform 160ms ease,
-      box-shadow 160ms ease;
-  }
-
-  .recent-cover img {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-
-  .recent-placeholder {
-    display: grid;
-    place-items: center;
-    width: 100%;
-    height: 100%;
-    background: linear-gradient(145deg, var(--accent), var(--accent-2));
-    color: var(--accent-contrast);
-    font-family: var(--font-display);
-    font-size: 1.5rem;
-    font-weight: 650;
-  }
-
-  .recent-progress {
-    position: absolute;
-    right: 0.25rem;
-    bottom: 0.25rem;
-    left: 0.25rem;
-    height: 3px;
-    border-radius: 999px;
-    background: rgba(0, 0, 0, 0.34);
-    overflow: hidden;
-  }
-
-  .recent-progress span {
-    display: block;
-    height: 100%;
-    border-radius: inherit;
-    background: #fff;
-  }
-
-  .recent-title {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    color: var(--muted);
-    font-size: 0.66rem;
-    line-height: 1.3;
-  }
-
-  .recent-book:hover .recent-cover {
-    transform: translateY(-2px);
-    box-shadow: 0 12px 20px -14px var(--shadow-color);
-  }
-
-  .picker-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-  }
-
-  .picker select {
-    flex: 1;
-    min-width: 14rem;
-    min-height: 42px;
-    padding: 0.55rem 0.7rem;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    font: inherit;
-    font-size: 0.88rem;
-  }
-
   .hint {
     margin: 0;
     color: var(--muted);
@@ -5674,10 +5611,20 @@
     column-fill: auto;
   }
 
+  .page-end {
+    display: none;
+  }
+
+  .surface.paged .page-end {
+    position: absolute;
+    top: 0;
+    display: block;
+    width: 1px;
+    height: 1px;
+  }
+
   .surface.paged.spread .chapter {
     column-count: 2;
-    padding-inline: max(var(--reader-margin), 1.75rem);
-    column-gap: calc(2 * max(var(--reader-margin), 1.75rem));
   }
 
   .chapter :global(p) {
@@ -6011,10 +5958,6 @@
     text-align: center;
   }
 
-  .pager-status strong {
-    font-size: 0.7rem;
-    letter-spacing: 0.02em;
-  }
 
   .pager-title {
     max-width: 12rem;
@@ -6023,22 +5966,6 @@
     white-space: nowrap;
     color: var(--muted);
     font-size: 0.62rem;
-  }
-
-  .pager-track {
-    width: 7rem;
-    height: 3px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    overflow: hidden;
-  }
-
-  .pager-track > span {
-    display: block;
-    height: 100%;
-    border-radius: inherit;
-    background: linear-gradient(90deg, var(--accent), var(--accent-2));
-    transition: width 160ms ease;
   }
 
   @media (max-width: 640px) {
@@ -6447,23 +6374,11 @@
       gap: 0.55rem;
     }
 
-    .toolbar-actions {
-      width: 100%;
-    }
-
     .controls {
       flex: 1 1 auto;
       width: auto;
       min-width: 0;
       justify-content: space-between;
-    }
-
-    .controls .control-metrics {
-      display: inline-flex;
-    }
-
-    .controls .control-mirror {
-      display: none;
     }
 
     .progress {
@@ -6517,10 +6432,6 @@
 
     .subtitle {
       display: block;
-    }
-
-    .control-mirror {
-      display: none;
     }
 
     .chapter {
@@ -6695,8 +6606,11 @@
   }
 
   .surface.paged .chapter {
-    padding: 42px clamp(30px, 5vw, 64px) 34px;
-    column-gap: calc(var(--reader-margin) * 2);
+    /* El hueco entre columnas es siempre dos márgenes: así cada página mide
+       exactamente el ancho visible y el texto no se desplaza al avanzar. */
+    --page-inset: max(var(--reader-margin), 28px);
+    padding: 42px var(--page-inset) 34px;
+    column-gap: calc(var(--page-inset) * 2);
   }
 
   .chapter {
@@ -6807,11 +6721,6 @@
     font-size: 0.65rem;
   }
 
-  .pager-status strong {
-    color: var(--text);
-    font-size: 0.65rem;
-    font-weight: 600;
-  }
 
   .pager-title {
     max-width: 42ch;
@@ -6819,18 +6728,6 @@
     font-size: 0.65rem;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .pager-track {
-    width: 72px;
-    height: 3px;
-    margin-left: 4px;
-    border-radius: 999px;
-    background: var(--surface-4);
-  }
-
-  .pager-track span {
-    background: var(--accent);
   }
 
   .tts-bar {
@@ -7040,14 +6937,6 @@
     font-weight: 500;
   }
 
-  .picker {
-    max-width: 720px;
-    margin: 40px auto;
-    border-radius: 20px;
-    background: var(--surface);
-    box-shadow: var(--shadow-sm);
-  }
-
   @media (max-width: 900px) {
     .reader {
       height: 100%;
@@ -7095,7 +6984,8 @@
     }
 
     .surface.paged .chapter {
-      padding: 28px 22px 24px;
+      --page-inset: clamp(14px, calc(var(--reader-margin) * 0.46), 40px);
+      padding: 28px var(--page-inset) 24px;
     }
 
     .chapter {
@@ -7115,8 +7005,7 @@
       gap: 2px;
     }
 
-    .pager-title,
-    .pager-track {
+    .pager-title {
       display: none;
     }
 
@@ -8048,58 +7937,7 @@
     margin-top: 3px;
   }
 
-  .mobile-reading-status {
-    display: none;
-  }
-
   @media (max-width: 900px) {
-    .mobile-reading-status {
-      display: none;
-    }
-
-    .mobile-reading-copy {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      min-width: 0;
-      color: var(--muted);
-      font-size: 0.62rem;
-      font-weight: 550;
-    }
-
-    .mobile-reading-copy :global(svg) {
-      flex: 0 0 auto;
-      color: var(--accent);
-    }
-
-    .mobile-reading-copy span {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .mobile-reading-status strong {
-      color: var(--accent);
-      font-size: 0.6rem;
-      font-weight: 650;
-      white-space: nowrap;
-    }
-
-    .mobile-reading-track {
-      grid-column: 1 / -1;
-      height: 3px;
-      overflow: hidden;
-      border-radius: 999px;
-      background: var(--surface-3);
-    }
-
-    .mobile-reading-track span {
-      display: block;
-      height: 100%;
-      border-radius: inherit;
-      background: linear-gradient(90deg, var(--accent), var(--accent-2));
-      transition: width 160ms ease;
-    }
 
     .controls {
       max-width: none;
@@ -8119,10 +7957,6 @@
       height: 40px;
       min-height: 40px;
       border-radius: 10px;
-    }
-
-    .controls .control-fullscreen {
-      display: none;
     }
   }
 
@@ -8638,21 +8472,303 @@
     backdrop-filter: blur(2px);
   }
 
-  .mobile-reading-score {
+  /* ── Barra, paginador y modo concentración ─────────────────────────── */
+  .more-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 24px;
+    z-index: 2;
     display: flex;
-    align-items: center;
-    gap: 5px;
+    flex-direction: column;
+    width: min(19rem, calc(100vw - 20px));
+    max-height: min(70dvh, 34rem);
+    padding: 6px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
   }
 
-  .mobile-reading-metrics {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 50%;
+  .more-menu button {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.84rem;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .more-menu button:hover,
+  .more-menu button:focus-visible {
     background: var(--surface-2);
+  }
+
+  .more-menu button :global(svg) {
+    flex: 0 0 auto;
+    color: var(--muted);
+  }
+
+  .more-menu small {
+    display: block;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 0.72rem;
+    line-height: 1.35;
+  }
+
+  .menu-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .mobile-only {
+    display: none !important;
+  }
+
+  .pager-status {
+    flex-direction: column;
+    gap: 0;
+    min-width: 0;
+    padding: 0 12px;
+  }
+
+  .pager-title,
+  .pager-meta {
+    max-width: 100%;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 0.7rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pager-meta {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pager-meta span:first-child {
     color: var(--accent);
+    font-weight: 650;
+  }
+
+  .scrubber {
+    width: 100%;
+    max-width: 460px;
+    height: 22px;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+  }
+
+  .scrubber::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--accent) var(--fill),
+      var(--surface-4) var(--fill)
+    );
+  }
+
+  .scrubber::-webkit-slider-thumb {
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;
+    border: 2px solid var(--surface);
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: var(--shadow-sm);
+    -webkit-appearance: none;
+  }
+
+  .scrubber:focus-visible {
+    border-radius: 8px;
+    outline: 2px solid var(--accent);
+  }
+
+  .return-chip {
+    position: absolute;
+    bottom: calc(76px + var(--safe-bottom));
+    left: 50%;
+    z-index: 16;
+    display: flex;
+    max-width: calc(100% - 24px);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    box-shadow: var(--shadow-md);
+    transform: translateX(-50%);
+  }
+
+  .return-chip button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    min-height: 40px;
+    padding: 0 6px 0 16px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .return-chip button span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .return-chip .dismiss {
+    flex: 0 0 40px;
+    justify-content: center;
+    padding: 0;
+    color: var(--muted);
+  }
+
+  .reader.focus .toolbar,
+  .reader.focus .reader-pager,
+  .reader.focus .return-chip {
+    display: none;
+  }
+
+  .focus-exit {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+    height: calc(16px + var(--safe-bottom));
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .focus-exit span {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    height: 3px;
+    background: color-mix(in srgb, var(--accent) 60%, transparent);
+    transition: height 140ms ease;
+  }
+
+  .focus-exit:hover span,
+  .focus-exit:focus-visible span {
+    height: 8px;
+  }
+
+  @media (pointer: coarse) {
+    .surface.paged {
+      touch-action: pan-y pinch-zoom;
+    }
+  }
+
+  @media (max-width: 900px) {
+    .desktop-only {
+      display: none !important;
+    }
+
+    .mobile-only {
+      display: flex !important;
+    }
+
+    .toolbar {
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      min-height: 52px;
+      padding: 4px 8px;
+    }
+
+    .toolbar-context {
+      flex: 1 1 0;
+      width: auto;
+      min-width: 0;
+    }
+
+    .bar-back {
+      border: 0;
+      background: transparent;
+    }
+
+    .controls {
+      flex: 0 0 auto;
+      width: auto;
+      padding: 0;
+      overflow: visible;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+
+    .controls button {
+      width: 42px;
+      min-width: 42px;
+      height: 44px;
+      min-height: 44px;
+    }
+
+    .more-menu {
+      right: 10px;
+    }
+
+    .more-menu button {
+      min-height: 48px;
+    }
+
+    .pager-title {
+      display: block;
+    }
+
+    .time-left {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .scrubber {
+      height: 28px;
+    }
+
+    .pager-step {
+      min-width: 44px;
+      min-height: 44px;
+    }
+  }
+
+  /* La posición ya se ve en el paginador; aquí la barra solo estorba. */
+  .surface.paged {
+    scrollbar-width: none;
+  }
+
+  .surface.paged::-webkit-scrollbar {
+    display: none;
   }
 </style>

@@ -687,7 +687,6 @@ async fn run_streaming_session<R: Runtime>(
     mirror: Option<&MirrorHub>,
 ) -> std::result::Result<(), SessionFailure> {
     let sequence = plan.sequence.clone();
-    let total = sequence.chunks.len();
     let default_voice = plan.default_voice.clone();
     let (audio_tx, audio_rx) = mpsc::channel::<QueuedAudio>(2);
     let (event_tx, mut event_rx) = mpsc::channel::<AudioPlaybackEvent>(32);
@@ -705,7 +704,12 @@ async fn run_streaming_session<R: Runtime>(
     let producer_service = service.clone();
     let producer_sequence = sequence.clone();
     let producer = tauri::async_runtime::spawn(async move {
-        for index in start_index..total {
+        for (index, chunk) in producer_sequence
+            .chunks
+            .iter()
+            .enumerate()
+            .skip(start_index)
+        {
             if producer_control.is_cancelled() {
                 break;
             }
@@ -714,7 +718,6 @@ async fn run_streaming_session<R: Runtime>(
                 break;
             }
 
-            let chunk = &producer_sequence.chunks[index];
             if chunk.speech.trim().is_empty() {
                 continue;
             }
@@ -830,14 +833,13 @@ async fn run_prefetched_session<R: Runtime>(
     mirror: Option<&MirrorHub>,
 ) -> std::result::Result<(), SessionFailure> {
     let sequence = plan.sequence.clone();
-    let total = sequence.chunks.len();
     let default_voice = plan.default_voice.clone();
     let (tx, mut rx) = mpsc::channel::<std::result::Result<PreparedChunk, SessionFailure>>(2);
 
     let producer_control = control.clone();
     let producer_service = service.clone();
     let producer = tauri::async_runtime::spawn(async move {
-        for index in start_index..total {
+        for (index, chunk) in sequence.chunks.iter().enumerate().skip(start_index) {
             if producer_control.is_cancelled() {
                 break;
             }
@@ -846,7 +848,6 @@ async fn run_prefetched_session<R: Runtime>(
                 break;
             }
 
-            let chunk = &sequence.chunks[index];
             if chunk.speech.trim().is_empty() {
                 continue;
             }

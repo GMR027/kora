@@ -59,6 +59,14 @@ export interface BookSummary {
   categoryIds: string[];
 }
 
+export interface CoverCandidate {
+  id: string;
+  kind: "embedded" | "page" | "design";
+  position: number;
+  /** Miniatura como `data:` URL. */
+  preview: string;
+}
+
 export interface TrashedBookSummary extends BookSummary {
   deletedAt: string;
 }
@@ -1028,6 +1036,7 @@ export interface KoraErrorPayload {
 export type AudiobookScope =
   | { kind: "chapter"; section: number }
   | { kind: "selection"; section: number; start: number; end: number }
+  | { kind: "chapters"; sections: number[] }
   | { kind: "fullBook" };
 
 export type AudiobookStatus =
@@ -1166,6 +1175,16 @@ export interface AudiobookInfo {
   favorite: boolean;
   audioOnly: boolean;
   categoryIds: string[];
+  /** Capítulos ya narrados de una generación interrumpida. */
+  savedChapters?: number;
+}
+
+export interface AudiobookOutlineSection {
+  index: number;
+  title: string;
+  characters: number;
+  /** Falso para portadillas, créditos e índices. */
+  suggested: boolean;
 }
 
 export interface AudiobookAlbumInfo {

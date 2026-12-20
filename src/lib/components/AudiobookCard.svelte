@@ -345,10 +345,14 @@
               type="button"
               onclick={onRetry}
               disabled={busy}
-              title={$t("audiobooks.retry")}
-              aria-label={$t("audiobooks.retry")}
+              title={item.savedChapters
+                ? $t("convert.resume", { count: item.savedChapters })
+                : $t("audiobooks.retry")}
+              aria-label={item.savedChapters
+                ? $t("convert.resume", { count: item.savedChapters })
+                : $t("audiobooks.retry")}
             >
-              <Icon name="sync" size={16} />
+              <Icon name={item.savedChapters ? "play" : "sync"} size={16} />
             </button>
           {/if}
           <button

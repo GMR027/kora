@@ -43,6 +43,8 @@ Cada cambio de pantalla tiene una transición suave y respeta
   previa del texto, modo de capítulos y la opción de reemplazar el PDF o crear
   un EPUB nuevo. Si reemplazas, se conservan progreso, categorías, anotaciones
   y audiolibros.
+- **Cambiar portada** propone las imágenes del libro o las páginas del PDF, tres
+  diseños de Kora o un archivo JPG, PNG o WebP.
 - En el menú de cualquier libro, **Crear audiolibro** abre el generador con el
   libro ya seleccionado. **Enviar a audiolibro** crea una ficha en Audiolibros
   sin sintetizar nada: el audio se narra en tiempo real cuando eliges un
@@ -71,10 +73,20 @@ Cada cambio de pantalla tiene una transición suave y respeta
 
 ### EPUB
 
-- Selecciona texto y usa la barra de selección: aparecen **Nota**, **Resaltar**
-  (con paleta de colores), **Subrayar**, **Escuchar selección**, **Copiar cita**
-  y **Consultar**. **Escuchar selección** reproduce solo ese extracto y se
-  detiene al terminar; **Anotaciones** abre el panel con el pasaje seleccionado.
+- Antes de abrir un libro, el lector muestra una estantería con **Seguir
+  leyendo** y tu biblioteca con portadas y búsqueda.
+- Selecciona texto y aparece la barra de selección: junto al pasaje en
+  escritorio y abajo en el móvil. Un toque en un color resalta; también hay
+  **Subrayar**, **Nota**, **Cita**, **Reaccionar**, **Copiar**, **Escuchar** y
+  **Consultar**.
+- En modo paginado del móvil, desliza o toca los bordes para pasar página. Toca
+  el centro para entrar o salir del **Modo concentración** (tecla `F` en
+  escritorio). El gesto Atrás cierra el panel abierto, después el modo
+  concentración y después el libro.
+- El deslizador inferior recorre todo el libro. Tras un salto aparece **Volver
+  a…** para regresar al pasaje anterior.
+- **Más opciones** reúne la búsqueda, la IA local, **Crear audiolibro**, las
+  métricas, el espejo y la pantalla completa.
 - **Índice** abre la tabla de contenidos.
 - **Ajustes de lectura** permite fuente, tamaño, interlineado, márgenes, tema,
   textura y modo paginado/scroll.
@@ -87,17 +99,14 @@ Cada cambio de pantalla tiene una transición suave y respeta
 
 - **Índice y navegación** reúne el índice, la búsqueda en todo el libro y el
   salto directo a una página del capítulo.
-- **Marcadores y citas** agrupa marcadores, notas, citas y reacciones, con
-  búsqueda local y un botón para marcar la página actual.
-- La pestaña **Marcadores** muestra el pasaje seleccionado con la paleta del
-  resaltador y las acciones Resaltar, Subrayar, Escuchar, Copiar cita y
-  Consultar. **Nueva nota** abre el editor de la nota marginal con el pasaje
-  citado.
+- **Anotaciones** reúne resaltados, notas, citas, marcapáginas y reacciones por
+  capítulo. Permite buscar, filtrar por tipo o color, editar, deshacer un
+  borrado durante unos segundos y exportar a Markdown.
 - **Consultar** abre una consulta de términos con la IA local: definición
   contextual, etimología cuando el modelo la conoce, sinónimos y uso en el
   pasaje. Se puede copiar o guardar como nota.
-- **Métricas de lectura** (botón de gráfico en la barra de progreso móvil y
-  **Modo ensayo** en el reproductor TTS) muestra precisión, ritmo e historial de
+- **Métricas de lectura** (en **Más opciones** y en **Modo ensayo** del
+  reproductor TTS) muestra precisión, ritmo e historial de
   los últimos intentos a partir de la grabación comparada con Whisper.
 
 ### PDF
@@ -105,8 +114,9 @@ Cada cambio de pantalla tiene una transición suave y respeta
 - Usa `pdf.js` para renderizar el documento.
 - Puedes navegar por páginas, hacer zoom, buscar texto en todo el PDF y usar
   anotaciones.
-- Selecciona texto y abre **Anotaciones**: el pasaje seleccionado incluye
-  **Escuchar** para reproducir solo ese extracto de la página.
+- La barra de selección y el panel de anotaciones son los mismos que en EPUB.
+- El botón de tres puntos reúne velocidad, tono, voz, auto-avance, modo ensayo y
+  espejo.
 - Si hay PDFium/Tesseract disponibles, el OCR y el auto-índice añaden texto
   buscable.
 - **Convertir a EPUB** genera un EPUB reflowable con portada, capítulos e
@@ -118,10 +128,10 @@ Cada cambio de pantalla tiene una transición suave y respeta
 
 ## Audiolibros
 
-- Genera un M4B completo, por capítulo o por selección desde el botón
-  **Generar audiolibro** o desde **Crear audiolibro** en el menú de un libro;
-  el modal permite elegir libro, alcance, estilo de narración (neutro, calmado,
-  dramático o enérgico), velocidad base y voz.
+- **Generar audiolibro**, o **Crear audiolibro** desde un libro o el lector,
+  abre tres pasos: qué narrar (capítulos del EPUB o páginas del PDF), voz y
+  estilo, y revisión con la duración estimada. Los créditos e índices vienen
+  desmarcados.
 - En **Android** la generación también está disponible con las voces del
   sistema. Usa un muxer AAC nativo y un servicio en primer plano, así que
   puede seguir con la pantalla apagada. Los capítulos se navegan dentro de
@@ -133,7 +143,8 @@ Cada cambio de pantalla tiene una transición suave y respeta
   puede reordenar con las flechas, quitar o vaciar desde el panel «Cola de
   generación».
 - Durante la generación puedes **pausar**, **reanudar** o **cancelar** desde la
-  franja de tarea activa. La cancelación descarta el audio parcial. Si cierras
+  franja de tarea activa. Los capítulos ya
+  narrados se conservan al cancelar. Si cierras
   la app, la cola pendiente se conserva; el trabajo que estaba en curso vuelve
   a la cola y se reintenta al volver a abrirla.
 - **Álbumes**: agrupa audiolibros por sagas, cursos o temas, ordénalos y
@@ -160,9 +171,9 @@ Cada cambio de pantalla tiene una transición suave y respeta
   audiolibros. La cola avanza al siguiente título mientras la app está en
   primer plano. Los álbumes son locales: no viajan en la sincronización normal
   porque los audiolibros solo se comparten explícitamente.
-- Si una generación falla o se cancela, la tarjeta muestra **Reintentar
-  generación**. El reintento reutiliza la voz, el alcance, el estilo y el
-  reparto guardados, y conserva los marcadores de voz del audiolibro.
+- Si una generación falla o se cancela, la tarjeta permite **Reanudar** desde el
+  último capítulo terminado, con la misma voz, alcance, estilo y reparto. Los
+  marcadores de voz del audiolibro se conservan.
 - La importación acepta M4B, M4A, MP3, AAC, FLAC y OGG. En escritorio comprueba
   ffmpeg y Whisper Base, permite descargar el modelo y conserva la portada
   embebida cuando existe. En Android usa `MediaMetadataRetriever` para leer

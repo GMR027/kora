@@ -9,9 +9,9 @@ sincronización peer-to-peer en red local. Construido con **Rust + Tauri 2** y
 Kora se descarga únicamente desde el clúster oficial:
 
 - Landing y descargas: <https://kora.iguzman.com.mx/#descargas>
-- Android: <https://kora.iguzman.com.mx/downloads/Kora-0.2.1-android.apk>
-- Linux Debian/Ubuntu: <https://kora.iguzman.com.mx/downloads/Kora_0.2.1_amd64.deb>
-- Linux Fedora/RPM: <https://kora.iguzman.com.mx/downloads/Kora-0.2.1-1.x86_64.rpm>
+- Android: <https://kora.iguzman.com.mx/downloads/Kora-0.3.0-android.apk>
+- Linux Debian/Ubuntu: <https://kora.iguzman.com.mx/downloads/Kora_0.3.0_amd64.deb>
+- Linux Fedora/RPM: <https://kora.iguzman.com.mx/downloads/Kora-0.3.0-1.x86_64.rpm>
 
 La app consulta `https://kora.iguzman.com.mx/downloads/latest.json` y descarga
 la actualización desde ese mismo host. GitHub se usa solo para el código
@@ -59,7 +59,7 @@ fuente: no se publican binarios, releases ni GitHub Pages.
 | `pnpm check` (svelte-check) | ✅ 0 errores, 0 warnings |
 | `cargo fmt --check` | ✅ |
 | `cargo clippy --workspace --all-targets -- -D warnings` | ✅ |
-| `cargo test --workspace` | ✅ 226 unitarios + 5 M4B + 5 flujo de audiolibros + 4 PDF/OCR + 2 TTS + 1 clonación (E2E opcional); 3 ignorados |
+| `cargo test --workspace` | ✅ 241 unitarios + 5 M4B + 5 flujo de audiolibros + 4 PDF/OCR + 2 TTS + 1 clonación (E2E opcional); 3 ignorados |
 | Temas y texturas | ✅ 4 temas integrados + temas por cuenta, 10 texturas y contraste |
 | i18n | ✅ español/inglés tipado con paridad de claves |
 | Accesibilidad | ✅ 48dp, foco visible, skip link, ARIA y reduced-motion |
@@ -79,6 +79,7 @@ fuente: no se publican binarios, releases ni GitHub Pages.
 | Conversión PDF→EPUB | ✅ capítulos, OCR, reubicación de anotaciones y portada |
 | Conversión texto↔audio | ✅ EPUB/PDF→M4B desde la biblioteca y audiolibro sin texto→EPUB con Whisper |
 | Álbumes de audiolibros | ✅ colecciones ordenadas, mosaico de portadas y reproducción en cola |
+| Conversión reanudable | ✅ cada capítulo narrado se guarda y la generación continúa donde se interrumpió |
 | Audiolibros bajo demanda | ✅ vínculo libro→audiolibro sin M4B; narración TTS en streaming por capítulo |
 | Generación M4B en Android | ✅ MediaCodec/MediaMuxer, servicio en primer plano y capítulos en el manifiesto |
 | Papelera y copias | ✅ restauración, ZIP verificado y purga |
@@ -276,7 +277,8 @@ conexión del pool y `audit_log` es append-only.
 | `library_trash` / `library_restore` / `library_purge_book` / `library_empty_trash` | Papelera, restauración y borrado definitivo |
 | `library_ensure_cover` | Genera una portada si el libro no tiene |
 | `library_set_favorite` / `library_assign_category` / `library_unassign_category` | Favoritos y categorías |
-| `library_replace_cover` | Guarda una portada nueva y limpia la anterior |
+| `library_replace_cover` | Guarda una portada nueva desde un archivo, normalizada, y limpia la anterior |
+| `library_cover_candidates` / `library_set_cover` | Propone portadas (imágenes del EPUB, páginas del PDF y diseños) y aplica la elegida |
 | `category_list` / `category_create` / `category_update` / `category_delete` | CRUD de categorías de la cuenta local |
 | `storage_usage` / `backup_library` / `restore_library` / `purge_storage` | Espacio, copia ZIP, restauración y limpieza de papelera/temporales |
 | `classification_get_config` / `classification_save_config` / `classification_status` | Configuración y estado de la clasificación asistida |
@@ -332,6 +334,7 @@ conexión del pool y `audit_log` es append-only.
 | `reader_add_extract` / `reader_list_extracts` | Guardan y listan extractos por libro |
 | `list_all_extracts` / `reader_delete_extract` | Extractos para Tejido y borrado |
 | `generate_audiobook` | Genera un M4B con estilo de narración, velocidad base y reparto de voces; en Android empaqueta con MediaCodec/MediaMuxer |
+| `audiobook_outline` | Capítulos de un libro con su extensión, para elegir qué narrar |
 | `enqueue_audiobook` / `audiobook_queue_status` | Cola persistente de generación con progreso, reparto y elementos pendientes |
 | `audiobook_album_list` / `audiobook_album_create` / `audiobook_album_update` / `audiobook_album_delete` | CRUD de álbumes de audiolibros |
 | `audiobook_album_add` / `audiobook_album_remove` / `audiobook_album_reorder` | Pertenencia y orden de los audiolibros de un álbum |
