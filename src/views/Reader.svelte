@@ -2938,27 +2938,41 @@
     range.setEnd(end.node, end.offset);
 
     const root = contentEl.getBoundingClientRect();
-    const rects = Array.from(range.getClientRects())
-      .filter((rect) => rect.width > 0 && rect.height > 0)
-      .map((rect) => ({
-        left: rect.left - root.left,
-        top: rect.top - root.top,
-        width: rect.width,
-        height: rect.height,
-      }));
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (rect) => rect.width > 0 && rect.height > 0,
+    );
+    const rects = clientRects.map((rect) => ({
+      left: rect.left - root.left,
+      top: rect.top - root.top,
+      width: rect.width,
+      height: rect.height,
+    }));
     ttsRects = rects;
 
-    if (autoScroll && rects.length > 0 && scrollerEl && settings?.mode !== "paged") {
-      const bounding = range.getBoundingClientRect();
+    if (autoScroll && rects.length > 0 && scrollerEl) {
       const surface = scrollerEl.getBoundingClientRect();
-      if (
-        bounding.top < surface.top + 70 ||
-        bounding.bottom > surface.bottom - 70
-      ) {
-        scrollerEl.scrollBy({
-          top: bounding.top - surface.top - surface.height * 0.35,
-          behavior: "smooth",
-        });
+      if (settings?.mode === "paged") {
+        // En modo paginado la frase puede caer en otra página: hay que girar
+        // para que el resaltado y la lectura sigan visibles.
+        const first = clientRects[0];
+        const size = Math.max(1, scrollerEl.clientWidth);
+        const relative = first.left - surface.left + scrollerEl.scrollLeft;
+        const page = Math.min(
+          pageCount,
+          Math.max(1, Math.floor(relative / size) + 1),
+        );
+        if (page !== pageIndex) scrollToPage(page);
+      } else {
+        const bounding = range.getBoundingClientRect();
+        if (
+          bounding.top < surface.top + 70 ||
+          bounding.bottom > surface.bottom - 70
+        ) {
+          scrollerEl.scrollBy({
+            top: bounding.top - surface.top - surface.height * 0.35,
+            behavior: "smooth",
+          });
+        }
       }
     }
   }

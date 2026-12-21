@@ -9,9 +9,9 @@ sincronización peer-to-peer en red local. Construido con **Rust + Tauri 2** y
 Kora se descarga únicamente desde el clúster oficial:
 
 - Landing y descargas: <https://kora.iguzman.com.mx/#descargas>
-- Android: <https://kora.iguzman.com.mx/downloads/Kora-0.3.0-android.apk>
-- Linux Debian/Ubuntu: <https://kora.iguzman.com.mx/downloads/Kora_0.3.0_amd64.deb>
-- Linux Fedora/RPM: <https://kora.iguzman.com.mx/downloads/Kora-0.3.0-1.x86_64.rpm>
+- Android: <https://kora.iguzman.com.mx/downloads/Kora-0.3.1-android.apk>
+- Linux Debian/Ubuntu: <https://kora.iguzman.com.mx/downloads/Kora_0.3.1_amd64.deb>
+- Linux Fedora/RPM: <https://kora.iguzman.com.mx/downloads/Kora-0.3.1-1.x86_64.rpm>
 
 La app consulta `https://kora.iguzman.com.mx/downloads/latest.json` y descarga
 la actualización desde ese mismo host. GitHub se usa solo para el código
@@ -59,7 +59,7 @@ fuente: no se publican binarios, releases ni GitHub Pages.
 | `pnpm check` (svelte-check) | ✅ 0 errores, 0 warnings |
 | `cargo fmt --check` | ✅ |
 | `cargo clippy --workspace --all-targets -- -D warnings` | ✅ |
-| `cargo test --workspace` | ✅ 241 unitarios + 5 M4B + 5 flujo de audiolibros + 4 PDF/OCR + 2 TTS + 1 clonación (E2E opcional); 3 ignorados |
+| `cargo test --workspace` | ✅ 242 unitarios + 5 M4B + 5 flujo de audiolibros + 4 PDF/OCR + 2 TTS + 1 clonación (E2E opcional); 3 ignorados |
 | Temas y texturas | ✅ 4 temas integrados + temas por cuenta, 10 texturas y contraste |
 | i18n | ✅ español/inglés tipado con paridad de claves |
 | Accesibilidad | ✅ 48dp, foco visible, skip link, ARIA y reduced-motion |
@@ -68,7 +68,7 @@ fuente: no se publican binarios, releases ni GitHub Pages.
 | Android APK núcleo | ✅ workflow x86_64 y build local x86_64; en aarch64 no es nativo |
 | APK debug universal | ✅ compilado localmente para las cuatro ABI |
 | Audiolibros Android | ✅ Media3 ExoPlayer, `MediaSessionService`, notificación, segundo plano y pantalla apagada |
-| TTS Android | ✅ `TextToSpeech` + `MediaSessionService`; pack opcional Supertonic 3 con 6 voces neuronales |
+| TTS Android | ✅ `TextToSpeech` + `MediaSessionService`; Supertonic 3 con cola continua, recarga de modelo y avance de página |
 | APK release firmado | ✅ 64 MB, `arm64`, firma V2 verificada con la llave de Kora |
 | Icono Android adaptativo | ✅ fondo propio y primer plano con margen seguro; sin esquinas negras ni recorte del arte |
 | Búsqueda semántica | ✅ chunking UTF-16, coseno y ranking con proveedor determinista |

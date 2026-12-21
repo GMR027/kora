@@ -152,6 +152,8 @@ pub(crate) struct SpeechFileStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub current_index: usize,
+    #[serde(default)]
+    pub queue_size: usize,
 }
 
 pub(crate) fn play_speech_file(path: &str, volume: f32) -> Result<()> {

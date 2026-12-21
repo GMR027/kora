@@ -1,20 +1,12 @@
-# Kora 0.3.0
+# Kora 0.3.1
 
-- **Lector renovado**: barra de una sola fila, menú «Más», modo concentración,
-  deslizador para moverse por el libro, tiempo restante del capítulo y botón
-  para volver tras un salto. Una estantería con portadas sustituye a la lista.
-- **Gestos en el móvil**: pasa página deslizando o tocando los bordes; el centro
-  oculta las barras y el gesto Atrás cierra el panel, el modo concentración y
-  después el libro.
-- **Anotaciones unificadas**: barra junto al texto seleccionado, también en PDF,
-  y un solo panel por capítulos con búsqueda, filtros, deshacer al borrar y
-  exportación a Markdown.
-- **Audiolibros por pasos**: elige los capítulos, la voz y revisa la duración
-  estimada. Si la conversión se interrumpe, continúa desde el último capítulo
-  terminado.
-- **Portadas**: elige entre las imágenes del libro, las páginas del PDF, tres
-  diseños de Kora o un archivo. Las imágenes se validan y se enderezan.
-- **Correcciones**: el texto ya no se desplaza ni se corta en modo paginado, y
-  «Crear audiolibro» abre el libro elegido en lugar del primero.
-- APK Android `arm64` con `versionCode` 13. Los paquetes de Linux se actualizan
+- **Escuchar en Android corregido**: las frases de Supertonic se reproducen en
+  cadena sin detenerse tras la primera palabra ni saltarse capítulos.
+- El entorno de ONNX Runtime se reutiliza al recargar el modelo, evitando el
+  error «only one environment is allowed per process».
+- Detener y reanudar, o avanzar de capítulo automáticamente, ya no deja la
+  siguiente lectura sin audio.
+- En modo paginado el lector gira la página para seguir la frase resaltada.
+- Se corrige la carrera que podía perder el último fragmento de una sección.
+- APK Android `arm64` con `versionCode` 14. Los paquetes de Linux se actualizan
   con los mismos cambios.

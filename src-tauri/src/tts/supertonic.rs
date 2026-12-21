@@ -476,13 +476,7 @@ impl SupertonicService {
         let started = Instant::now();
         let config = load_config(&self.root)?;
         let indexer = load_indexer(&self.root)?;
-        let environment = ort::init()
-            .with_name("kora-supertonic")
-            .with_telemetry(false)
-            .build()
-            .map_err(|error| {
-                KoraError::Internal(format!("no se pudo iniciar ONNX Runtime: {error}"))
-            })?;
+        let environment = environment()?;
 
         let session = |name: &str| -> Result<Session> {
             let path = self.root.join("onnx").join(name);
@@ -685,6 +679,35 @@ struct AeConfig {
 struct TtlConfig {
     chunk_compress_factor: i32,
     latent_dim: i32,
+}
+
+/// ONNX Runtime permite un único entorno por proceso y no se puede crear de
+/// nuevo después de liberar las sesiones. En escritorio se comparte el de
+/// Piper/fastembed; en Android se crea una sola vez para todo el proceso.
+fn environment() -> Result<ort::environment::Environment> {
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(piper_rs::environment().clone())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        static ENVIRONMENT: std::sync::OnceLock<
+            std::result::Result<ort::environment::Environment, String>,
+        > = std::sync::OnceLock::new();
+        ENVIRONMENT
+            .get_or_init(|| {
+                ort::init()
+                    .with_name("kora-supertonic")
+                    .with_telemetry(false)
+                    .build()
+                    .map_err(|error| error.to_string())
+            })
+            .clone()
+            .map_err(|error| {
+                KoraError::Internal(format!("no se pudo iniciar ONNX Runtime: {error}"))
+            })
+    }
 }
 
 fn load_config(root: &Path) -> Result<Config> {
@@ -1206,6 +1229,9 @@ impl TtsEngine for SupertonicEngine {
         items: tokio::sync::mpsc::Receiver<QueuedAudio>,
         events: tokio::sync::mpsc::Sender<AudioPlaybackEvent>,
     ) -> Result<()> {
+        // Limpia la orden de parada de la sesión anterior; sin esto la nueva
+        // sesión termina al instante y el auto-avance salta de sección.
+        self.service.player.reset().await?;
         self.service.player.stream_audio(items, events).await
     }
 
@@ -1258,10 +1284,16 @@ mod tests {
     struct RecordingPlayer {
         played: AtomicUsize,
         stopped: AtomicUsize,
+        resets: AtomicUsize,
     }
 
     #[async_trait]
     impl AudioPlayer for RecordingPlayer {
+        async fn reset(&self) -> Result<()> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         async fn play(&self, _chunk: AudioChunk) -> Result<()> {
             self.played.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -1277,6 +1309,14 @@ mod tests {
 
         async fn stop(&self) -> Result<()> {
             self.stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn stream_audio(
+            &self,
+            _items: tokio::sync::mpsc::Receiver<QueuedAudio>,
+            _events: tokio::sync::mpsc::Sender<AudioPlaybackEvent>,
+        ) -> Result<()> {
             Ok(())
         }
     }
@@ -1299,6 +1339,24 @@ mod tests {
             .await
             .expect("reproducir PCM");
         assert_eq!(player.played.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_audio_resets_the_previous_stop() {
+        let directory = tempfile::tempdir().expect("directorio temporal");
+        let player = Arc::new(RecordingPlayer::default());
+        let service = Arc::new(SupertonicService::new(
+            directory.path().to_path_buf(),
+            player.clone(),
+        ));
+        let engine = SupertonicEngine::new(service);
+        let (_items_tx, items_rx) = tokio::sync::mpsc::channel(1);
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(1);
+        engine
+            .stream_audio(items_rx, events_tx)
+            .await
+            .expect("reproducir cola continua");
+        assert_eq!(player.resets.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -26,21 +26,24 @@ object SpeechFilePlayer {
     @Volatile private var state = "idle"
     @Volatile private var error: String? = null
     @Volatile private var currentIndex = 0
+    @Volatile private var queueCount = 0
     @Volatile private var positionMs = 0L
     private var player: ExoPlayer? = null
 
     fun status(): Pair<String, String?> = state to error
     fun currentIndex(): Int = currentIndex
     fun positionMs(): Long = positionMs
-    fun queueSize(): Int = queue.size
+    fun queueSize(): Int = queueCount
 
     /** Reproduce un único archivo, reiniciando cualquier cola anterior. */
     fun play(context: Context, path: String, volume: Float) {
         state = "starting"
         error = null
+        queueCount = 0
         handler.post {
             release()
             queue.clear()
+            queueCount = 0
             currentIndex = 0
             positionMs = 0
             enqueueOnMain(context, path, volume)
@@ -49,10 +52,6 @@ object SpeechFilePlayer {
 
     /** Añade un WAV al final de la cola sin cortar el audio actual. */
     fun enqueue(context: Context, path: String, volume: Float) {
-        if (state == "idle" || state == "finished" || state == "error") {
-            state = "starting"
-            error = null
-        }
         handler.post { enqueueOnMain(context, path, volume) }
     }
 
@@ -73,9 +72,17 @@ object SpeechFilePlayer {
     }
 
     fun stop() {
+        // Se marca de inmediato para que una sesión nueva no confunda el
+        // «finished» anterior con el final de su propia cola.
+        state = "idle"
+        error = null
+        currentIndex = 0
+        queueCount = 0
+        positionMs = 0
         handler.post {
             release()
             queue.clear()
+            queueCount = 0
             currentIndex = 0
             positionMs = 0
             state = "idle"
@@ -94,11 +101,23 @@ object SpeechFilePlayer {
         runCatching {
             val exo = player ?: createPlayer(context)
             exo.volume = volume.coerceIn(0f, 1f)
+            val playbackState = exo.playbackState
+            val addedIndex = exo.mediaItemCount
             exo.addMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             queue.add(path)
-            // Si la cola ya había terminado, hay que volver a prepararla para
-            // que el nuevo elemento empiece a sonar.
-            if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+            queueCount = queue.size
+            // Si la cola ya había terminado, hay que reanudarla en el elemento
+            // recién añadido. Llamar solo a prepare() dejaba el reproductor
+            // parado tras la primera frase.
+            if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                if (playbackState == Player.STATE_ENDED && addedIndex > 0) {
+                    currentIndex = addedIndex
+                    exo.seekTo(addedIndex, 0)
+                }
+                if (state == "idle" || state == "finished" || state == "error") {
+                    state = "starting"
+                    error = null
+                }
                 exo.prepare()
                 exo.playWhenReady = true
             }

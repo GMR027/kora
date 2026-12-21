@@ -305,6 +305,7 @@ mod android {
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let mut enqueued: VecDeque<(usize, PathBuf)> = VecDeque::new();
                 let mut current: Option<usize> = None;
+                let mut finished_count = 0usize;
                 let mut producer_done = false;
 
                 loop {
@@ -367,6 +368,7 @@ mod android {
                             {
                                 break;
                             }
+                            finished_count = finished_count.max(index);
                             current = Some(index);
                             if let Some((item_index, _)) = enqueued.get(index)
                                 && events
@@ -378,13 +380,24 @@ mod android {
                         }
                     }
 
-                    if status.state == "finished" && producer_done {
-                        if let Some(previous) = current
-                            && let Some((item_index, _)) = enqueued.get(previous)
-                        {
-                            let _ = events.blocking_send(AudioPlaybackEvent::Finished(*item_index));
+                    if status.state == "finished" {
+                        if let Some(previous) = current.take() {
+                            finished_count = finished_count.max(previous + 1);
+                            if let Some((item_index, _)) = enqueued.get(previous) {
+                                let _ = events
+                                    .blocking_send(AudioPlaybackEvent::Finished(*item_index));
+                            }
                         }
-                        break;
+                        // Si todos los WAV ya están en la lista del reproductor,
+                        // «finished» significa que terminó todo lo encolado.
+                        // Si aún faltan por añadir, es el final de la frase
+                        // anterior y hay que esperar a que empiece la siguiente.
+                        if status.queue_size >= enqueued.len() {
+                            finished_count = enqueued.len();
+                        }
+                        if producer_done && finished_count >= enqueued.len() {
+                            break;
+                        }
                     }
                     if status.state == "idle" && producer_done && enqueued.is_empty() {
                         break;
